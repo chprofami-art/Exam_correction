@@ -1,0 +1,7 @@
+{
+  "name": "ProfAssistant AI",
+  "description": "Une application intelligente pour aider les enseignants à créer des examens, gérer les étudiants et corriger automatiquement les copies via l'IA.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
