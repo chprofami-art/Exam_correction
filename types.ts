@@ -37,9 +37,9 @@ export interface GradingResult {
 export interface Submission {
   id: string;
   studentId: string;
-  exerciseId: string; // Linked to Exercise, not individual question
-  imageUrl?: string; // One image for the whole exercise
-  results: Record<string, GradingResult>; // Map questionId -> GradingResult
+  exerciseId: string; 
+  imageUrls: string[]; // Supporte plusieurs pages
+  results: Record<string, GradingResult>; 
   status: 'pending' | 'graded';
 }
 
