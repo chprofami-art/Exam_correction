@@ -32,6 +32,7 @@ export interface GradingResult {
   score: number;
   feedback: string;
   transcription: string;
+  pageIndex?: number; // Index de la page où la réponse a été trouvée
 }
 
 export interface Submission {
@@ -39,6 +40,7 @@ export interface Submission {
   studentId: string;
   exerciseId: string; 
   imageUrls: string[]; // Supporte plusieurs pages
+  rotations?: number[]; // Angle de rotation pour chaque page (0, 90, 180, 270)
   results: Record<string, GradingResult>; 
   status: 'pending' | 'graded';
 }
