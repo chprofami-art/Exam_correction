@@ -4,8 +4,8 @@ import { Question, QuestionType, GradingResult, Exercise } from "../types";
 
 // Basic Text Tasks: gemini-3-flash-preview
 const FLASH_MODEL = "gemini-3-flash-preview";
-// Complex Reasoning Tasks: gemini-3-pro-preview
-const PRO_MODEL = "gemini-3-pro-preview";
+// Complex Reasoning Tasks: gemini-3.1-pro-preview
+const PRO_MODEL = "gemini-3.1-pro-preview";
 
 // État de session : bascule en mode gratuit si le quota Pro est épuisé
 let isFreeModelFallbackActive = false;
@@ -180,7 +180,11 @@ export const gradeExercise = async (
     const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
     let examContext = `Correction de : "${exercise.title}"\n`;
     exercise.questions.forEach(q => {
-      examContext += `ID:${q.id} Q:${q.text} Corr: ${q.correctAnswer} Max:${q.maxPoints}\n`;
+      let critStr = "";
+      if (q.criteria && q.criteria.length > 0) {
+        critStr = " Critères: " + q.criteria.map(c => `[${c.text}: ${c.points} pts]`).join(", ") + ".";
+      }
+      examContext += `ID:${q.id} Q:${q.text} Corr: ${q.correctAnswer} Max:${q.maxPoints}${critStr}\n`;
     });
 
     const imageParts = imagesBase64.map(base64 => {
@@ -188,7 +192,7 @@ export const gradeExercise = async (
       return { inlineData: { mimeType, data } };
     });
 
-    const promptText = `Analyse la copie. Transcris, score (0-${exercise.questions[0].maxPoints}), feedback court, pageIndex. JSON format. \n ${examContext}`;
+    const promptText = `Analyse la copie. Transcris la réponse, calcule le score en fonction du corrigé et des critères fournis (s'ils existent), donne un feedback court, pageIndex. JSON format. \n ${examContext}`;
 
     const response = await ai.models.generateContent({
         model: getModelToUse(PRO_MODEL),

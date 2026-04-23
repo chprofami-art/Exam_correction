@@ -5,6 +5,12 @@ export enum QuestionType {
   TEXT = 'Question Ouverte'
 }
 
+export interface Criterion {
+  id: string;
+  text: string;
+  points: number;
+}
+
 export interface Question {
   id: string;
   number: string;
@@ -14,6 +20,7 @@ export interface Question {
   penalty?: number; 
   correctAnswer: string; 
   options?: string[]; 
+  criteria?: Criterion[];
 }
 
 export interface Exercise {
@@ -43,6 +50,7 @@ export interface Submission {
   rotations?: number[]; // Angle de rotation pour chaque page (0, 90, 180, 270)
   results: Record<string, GradingResult>; 
   status: 'pending' | 'graded';
+  adjustedScore?: number; // Score modifié manuellement
 }
 
 export enum AppView {

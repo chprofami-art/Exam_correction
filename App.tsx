@@ -6,10 +6,12 @@ import {
   Info, ListPlus, UserPlus, Files, Image as ImageIcon, FileText, AlertCircle, CopyPlus,
   Edit2, Check, Target, Download, FileSpreadsheet, MessageSquareText, ChevronRight,
   BarChart3, Database, Activity, ClipboardCheck, Eye, FileJson, RotateCw, ChevronLeft,
-  ChevronRight as ChevronRightIcon, ArrowUp, ArrowDown, MoveHorizontal, ZapOff
+  ChevronRight as ChevronRightIcon, ArrowUp, ArrowDown, MoveHorizontal, ZapOff,
+  Type as TypeIcon, ListOrdered, FileSearch
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import * as xlsx from 'xlsx';
 import { Button } from './components/Button';
 import { Input } from './components/Input';
 import { AppView, Question, QuestionType, Student, Submission, Exercise, GradingResult } from './types';
@@ -19,7 +21,7 @@ import { gradeExercise, parseExamContent, solveQuestion, refineCorrectAnswer, ge
 
 const DB_NAME = 'ProfAssistantDB';
 const STORE_NAME = 'submissions';
-const TOTAL_QUOTA_MB = 100;
+const TOTAL_QUOTA_MB = 300;
 
 const initDB = (): Promise<IDBDatabase> => {
   return new Promise((resolve, reject) => {
@@ -58,10 +60,24 @@ const loadSubmissionsFromDB = async (): Promise<Submission[]> => {
 
 // --- Utils ---
 
+const generateId = () => {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  // Fallback robuste pour les contextes non sécurisés ou anciens navigateurs
+  return Date.now().toString(36) + Math.random().toString(36).substring(2);
+};
+
 const getStorageUsage = async (submissions: Submission[]) => {
   let totalBytes = 0;
+  const seenUrls = new Set<string>();
   submissions.forEach(s => {
-    s.imageUrls.forEach(url => totalBytes += url.length * 2);
+    s.imageUrls.forEach(url => {
+      if (!seenUrls.has(url)) {
+        seenUrls.add(url);
+        totalBytes += url.length * 2;
+      }
+    });
   });
   const limit = TOTAL_QUOTA_MB * 1024 * 1024;
   return {
@@ -113,6 +129,7 @@ const App: React.FC = () => {
   const [hasEntered, setHasEntered] = useState(false);
   const [currentView, setCurrentView] = useState<AppView>(AppView.DASHBOARD);
   const fileImportRef = useRef<HTMLInputElement>(null);
+  const fileStudentImportRef = useRef<HTMLInputElement>(null);
   const [storageStatus, setStorageStatus] = useState({ percentage: 0, usedMB: "0" });
   const [apiUsageCount, setApiUsageCount] = useState(getApiUsageCount());
   const [isFreeModeActive, setIsFreeModeActive] = useState(getIsFreeModelActive());
@@ -137,6 +154,22 @@ const App: React.FC = () => {
   const [bulkText, setBulkText] = useState('');
   const [isParsing, setIsParsing] = useState(false);
   const [selectedExtractionType, setSelectedExtractionType] = useState<QuestionType>(QuestionType.MULTIPLE_CHOICE);
+
+  // Etats pour ajout d'étudiant
+  const [isAddingStudent, setIsAddingStudent] = useState(false);
+  const [isBulkAddingStudent, setIsBulkAddingStudent] = useState(false);
+  const [newStudentName, setNewStudentName] = useState('');
+  const [bulkStudentNames, setBulkStudentNames] = useState('');
+
+  // Etats pour la nouvelle session et l'édition du nom du projet
+  const [isResettingProject, setIsResettingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [isEditingProjectName, setIsEditingProjectName] = useState(false);
+  const [selectedStudentForGrading, setSelectedStudentForGrading] = useState<string | null>(null);
+  
+  // Etat pour ajuster manuellement la note totale d'un exercice pour un étudiant
+  const [editingAdjustedScore, setEditingAdjustedScore] = useState<{sId: string, eId: string} | null>(null);
+  const [tempExScore, setTempExScore] = useState<number>(0);
 
   // Chargement asynchrone depuis IndexedDB au démarrage
   useEffect(() => {
@@ -168,17 +201,32 @@ const App: React.FC = () => {
   }, []);
 
   const resetProject = () => {
-    if (confirm("Confirmer la suppression totale ?")) {
-      setExercises([]); setStudents([]); setSubmissions([]); setProjectName('');
-      localStorage.clear(); sessionStorage.clear(); 
-      indexedDB.deleteDatabase(DB_NAME);
-      window.location.reload();
-    }
+    setIsResettingProject(true);
+    setNewProjectName('');
+  };
+
+  const handleConfirmReset = () => {
+    if (!newProjectName.trim()) return;
+    setExercises([]); 
+    setStudents([]); 
+    setSubmissions([]); 
+    setProjectName(newProjectName.trim());
+    localStorage.clear(); 
+    sessionStorage.clear(); 
+    indexedDB.deleteDatabase(DB_NAME);
+    safeSave('exam_grader_project_name', newProjectName.trim());
+    setIsResettingProject(false);
+    setCurrentView(AppView.DASHBOARD);
   };
 
   const exportProject = () => {
     const data = { version: "5.0", projectName, exercises, students, submissions };
     downloadFile(JSON.stringify(data, null, 2), `${projectName.replace(/\s+/g, '_')}_backup.json`, 'application/json');
+  };
+
+  const getSubmissionScore = (sub: Submission) => {
+    if (sub.adjustedScore !== undefined) return sub.adjustedScore;
+    return (Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0);
   };
 
   const exportGlobalGradesCSV = () => {
@@ -189,16 +237,40 @@ const App: React.FC = () => {
       const exScores = exercises.map(ex => {
         const sub = submissions.find(s => s.studentId === student.id && s.exerciseId === ex.id && s.status === 'graded');
         if (sub) {
-          const score = (Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0);
+          const score = getSubmissionScore(sub);
           const max = ex.questions.reduce((a, q) => a + q.maxPoints, 0);
           rowTotal += score; rowMax += max;
-          return `${score}/${max}`;
+          return `${score.toFixed(1)}/${max}`;
         }
         return "-";
       });
       return [student.name, ...exScores, `${rowTotal.toFixed(1)} / ${rowMax.toFixed(1)}` ];
     });
     downloadFile(["\ufeff" + headers.join(","), ...rows.map(r => r.map(c => `"${c}"`).join(","))].join("\n"), `recapitulatif_global.csv`, 'text/csv;charset=utf-8;');
+  };
+
+  const exportGlobalGradesExcel = () => {
+    if (students.length === 0) return;
+    const headers = ["Nom", ...exercises.map(ex => ex.title), "Total"];
+    const rows = students.map(student => {
+      let rowTotal = 0, rowMax = 0;
+      const exScores = exercises.map(ex => {
+        const sub = submissions.find(s => s.studentId === student.id && s.exerciseId === ex.id && s.status === 'graded');
+        if (sub) {
+          const score = getSubmissionScore(sub);
+          const max = ex.questions.reduce((a, q) => a + q.maxPoints, 0);
+          rowTotal += score; rowMax += max;
+          return `${score.toFixed(1)}/${max}`;
+        }
+        return "-";
+      });
+      return [student.name, ...exScores, `${rowTotal.toFixed(1)} / ${rowMax.toFixed(1)}`];
+    });
+
+    const worksheet = xlsx.utils.aoa_to_sheet([headers, ...rows]);
+    const workbook = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(workbook, worksheet, "Notes");
+    xlsx.writeFile(workbook, `recapitulatif_global.xlsx`);
   };
 
   const importProject = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -214,6 +286,43 @@ const App: React.FC = () => {
       } catch (err) { alert("Format JSON invalide."); }
     };
     reader.readAsText(file); e.target.value = '';
+  };
+
+  const importStudentList = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      const lines = content.split(/\r?\n/).map(l => l.trim()).filter(l => l);
+      if (lines.length > 0) {
+        if(confirm(`Importer ${lines.length} étudiants ?`)) {
+          const newStudents = lines.map(name => ({ id: generateId(), name }));
+          setStudents(prev => [...prev, ...newStudents]);
+        }
+      } else {
+        alert("Fichier vide ou format incorrect (une ligne par nom).");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleAddStudent = () => {
+    if(!newStudentName.trim()) return;
+    setStudents(prev => [...prev, { id: generateId(), name: newStudentName.trim() }]);
+    setNewStudentName('');
+    setIsAddingStudent(false);
+  };
+
+  const handleBulkAddStudents = () => {
+    if (!bulkStudentNames.trim()) return;
+    const lines = bulkStudentNames.split(/\r?\n/).map(l => l.trim()).filter(l => l);
+    if (lines.length > 0) {
+      const newStudents = lines.map(name => ({ id: generateId(), name }));
+      setStudents(prev => [...prev, ...newStudents]);
+      setBulkStudentNames('');
+      setIsBulkAddingStudent(false);
+    }
   };
 
   const handleEditExercise = (ex: Exercise) => {
@@ -252,228 +361,755 @@ const App: React.FC = () => {
   }
 
   return (
-    <div className="flex h-screen bg-slate-100 overflow-hidden font-sans">
-      <aside className="w-72 bg-white border-r border-slate-200 flex flex-col shrink-0 shadow-lg z-30">
-        <div className="p-8 flex items-center gap-3">
-           <div className="w-10 h-10 bg-slate-950 rounded-xl flex items-center justify-center text-white shadow-lg"><FolderOpen className="w-5 h-5" /></div>
-           <div className="overflow-hidden"><h1 className="text-xs font-black truncate text-slate-900 uppercase tracking-tighter">{projectName}</h1></div>
-        </div>
-        <nav className="flex-1 px-4 space-y-2">
-            {[
-                { v: AppView.DASHBOARD, i: LayoutDashboard, l: 'Dashboard' },
-                { v: AppView.EXAM_EDITOR, i: BookOpen, l: 'Examens' },
-                { v: AppView.STUDENTS, i: Users, l: 'Étudiants' },
-                { v: AppView.GRADING, i: PenTool, l: 'Correction IA' }
-            ].map(item => (
-                <button key={item.v} onClick={() => { setCurrentView(item.v); if(item.v === AppView.EXAM_EDITOR) setEditorMode('list'); }} className={`w-full flex items-center gap-4 px-6 py-4 rounded-2xl transition-all text-[10px] font-black uppercase tracking-widest ${currentView === item.v ? 'bg-blue-600 text-white shadow-xl shadow-blue-500/20' : 'text-slate-500 hover:bg-slate-50'}`}>
-                    <item.i className="w-4 h-4" /> <span>{item.l}</span>
-                </button>
-            ))}
-        </nav>
-        
-        <div className="px-6 mb-4 space-y-3">
-          {isFreeModeActive && (
-            <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4 animate-pulse">
-              <div className="flex items-center gap-2 mb-1">
-                <ZapOff className="w-4 h-4 text-orange-600" />
-                <span className="text-[9px] font-black text-orange-700 uppercase">Mode de repli gratuit</span>
-              </div>
-              <p className="text-[8px] font-medium text-orange-600 leading-tight">Le quota Pro est épuisé. L'IA continue en mode Flash.</p>
+    <div className="bg-background text-on-background h-screen flex overflow-hidden">
+      
+      {/* SideNavBar */}
+      <nav className="fixed left-0 top-0 h-full w-[260px] border-r border-slate-800 bg-slate-900 z-50 flex flex-col overflow-y-auto">
+        <div className="p-6 pb-8 border-b border-slate-800">
+          <div className="flex items-center gap-4 mb-2">
+            <div className="w-10 h-10 rounded-lg bg-blue-600 flex items-center justify-center text-white font-bold text-xl">
+              <span className="material-symbols-outlined icon-fill">school</span>
             </div>
-          )}
-          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100">
-             <div className="flex items-center justify-between mb-2">
-                <span className="text-[8px] font-black text-slate-400 uppercase flex items-center gap-1"><Database className="w-3 h-3" /> Stockage</span>
-                <span className="text-[8px] font-black text-slate-500">{storageStatus.usedMB} Mo / {TOTAL_QUOTA_MB} Mo</span>
-             </div>
-             <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                <div className={`h-full transition-all duration-500 ${storageStatus.percentage > 90 ? 'bg-red-500' : 'bg-blue-500'}`} style={{ width: `${storageStatus.percentage}%` }} />
-             </div>
+            <div>
+              <h1 className="text-xl font-bold text-white tracking-tight">ProfAssistant AI</h1>
+              <p className="text-slate-400 font-public-sans antialiased text-sm font-medium mt-1">Excellence Académique</p>
+            </div>
           </div>
         </div>
-
-        <div className="p-6 border-t border-slate-100 bg-slate-50/50 space-y-3">
-            <button onClick={exportProject} className="w-full flex items-center gap-3 px-4 py-2 text-[10px] font-bold text-slate-600 hover:bg-white rounded-xl border border-transparent transition-colors"><HardDriveDownload className="w-4 h-4" /> Export Projet</button>
-            <button onClick={() => fileImportRef.current?.click()} className="w-full flex items-center gap-3 px-4 py-2 text-[10px] font-bold text-slate-600 hover:bg-white rounded-xl border border-transparent transition-colors"><HardDriveUpload className="w-4 h-4" /> Import Autre</button>
-            <button onClick={resetProject} className="w-full flex items-center gap-3 px-4 py-2 text-[10px] font-bold text-red-600 hover:bg-red-50 rounded-xl mt-4"><RotateCcw className="w-4 h-4" /> Nouvelle Session</button>
-            <input type="file" ref={fileImportRef} className="hidden" accept=".json" onChange={importProject} />
+        
+        <div className="flex-1 overflow-y-auto py-6 flex flex-col gap-2">
+          <ul className="space-y-1">
+            {[
+                { v: AppView.DASHBOARD, i: 'dashboard', l: 'Accueil' },
+                { v: AppView.EXAM_EDITOR, i: 'edit_document', l: 'Éditeur Sujet' },
+                { v: AppView.STUDENTS, i: 'group', l: 'Gestion Étudiants' },
+                { v: AppView.GRADING, i: 'psychology', l: 'Correction IA' }
+            ].map(item => (
+              <li key={item.v}>
+                <button 
+                  onClick={() => { setCurrentView(item.v); if(item.v === AppView.EXAM_EDITOR) setEditorMode('list'); }} 
+                  className={`w-full flex items-center gap-3 px-6 py-3 font-public-sans antialiased text-sm font-medium transition-all duration-200 ease-in-out ${currentView === item.v ? 'text-white bg-slate-800 border-l-4 border-blue-600' : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50'}`}
+                >
+                  <span className={`material-symbols-outlined ${currentView === item.v ? 'icon-fill' : ''}`}>{item.i}</span>
+                  {item.l}
+                </button>
+              </li>
+            ))}
+          </ul>
         </div>
-      </aside>
+        
+        <div className="p-6 border-t border-slate-800 flex flex-col gap-4 mt-auto">
+          {isFreeModeActive && (
+            <div className="bg-orange-950/30 border border-orange-900/50 rounded-lg p-3">
+              <div className="flex items-center gap-2 mb-1">
+                <span className="material-symbols-outlined text-sm text-orange-500">bolt</span>
+                <span className="text-[10px] font-bold text-orange-500 uppercase">Mode gratuit</span>
+              </div>
+              <p className="text-[10px] text-orange-400/80 leading-tight">Quota Pro épuisé. IA Flash en cours.</p>
+            </div>
+          )}
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between text-slate-400 font-public-sans antialiased text-sm font-medium">
+              <div className="flex items-center gap-3"><span className="material-symbols-outlined text-sm">cloud_queue</span> Stockage</div>
+              <span className="text-xs">{storageStatus.percentage}%</span>
+            </div>
+            <div className="w-full h-1 bg-slate-800 rounded-full overflow-hidden mt-1">
+                <div className={`h-full transition-all duration-500 ${storageStatus.percentage > 90 ? 'bg-red-500' : 'bg-blue-500'}`} style={{ width: `${storageStatus.percentage}%` }} />
+            </div>
+          </div>
+          <div className="flex items-center gap-3 text-slate-400 font-public-sans antialiased text-sm font-medium">
+            <span className="material-symbols-outlined text-sm">analytics</span>
+            <span>API Quota ({getApiUsageCount()})</span>
+          </div>
+        </div>
+      </nav>
 
-      <main className="flex-1 overflow-y-auto bg-slate-50 p-12">
-          <div className="max-w-6xl mx-auto">
+      {/* Main Content Wrapper */}
+      <div className="flex-1 flex flex-col ml-[260px] relative min-w-0 h-screen">
+        
+        {/* TopAppBar */}
+        <header className="bg-white docked full-width top-0 sticky z-40 border-b border-slate-200 h-16 flex items-center justify-between px-8 shrink-0">
+          <div className="flex items-center gap-4">
+            <h2 className="text-lg font-semibold text-slate-900 font-public-sans tracking-wide">
+              {isEditingProjectName ? (
+                <input 
+                  autoFocus
+                  className="bg-surface-container-low border border-primary p-1 focus:ring-1 focus:ring-primary text-slate-900 font-semibold rounded px-2 py-1 outline-none w-64"
+                  value={projectName}
+                  onChange={e => setProjectName(e.target.value)}
+                  onBlur={() => setIsEditingProjectName(false)}
+                  onKeyDown={e => { if (e.key === 'Enter') setIsEditingProjectName(false); }}
+                />
+              ) : (
+                <span className="cursor-pointer hover:bg-surface-container-low rounded px-2 py-1 transition-colors block w-64 truncate" onClick={() => setIsEditingProjectName(true)}>
+                  {projectName || 'Projet sans nom'}
+                </span>
+              )}
+            </h2>
+            <div className="flex items-center text-slate-500 font-public-sans text-sm tracking-wide bg-surface-container-low px-3 py-1.5 rounded-full">
+              <span className="material-symbols-outlined text-[18px] mr-1 text-green-600">check_circle</span>
+              Sauvegardé
+            </div>
+          </div>
+          <div className="flex items-center gap-6">
+            <button onClick={() => fileImportRef.current?.click()} className="text-slate-500 hover:text-blue-600 transition-colors font-medium text-sm flex items-center gap-1 cursor-pointer">
+              <span className="material-symbols-outlined text-sm">upload_file</span> Importer
+            </button>
+            <input type="file" ref={fileImportRef} className="hidden" accept=".json" onChange={importProject} />
+
+            <button onClick={exportProject} className="text-blue-900 font-public-sans text-sm tracking-wide font-medium hover:text-blue-600 transition-colors cursor-pointer active:opacity-70 flex items-center gap-2 bg-blue-50 px-4 py-2 rounded-lg">
+              <span className="material-symbols-outlined text-[20px]">download</span>
+              Exporter
+            </button>
+            <div className="flex items-center gap-4 text-slate-500 border-l border-slate-200 pl-6">
+              <button className="hover:text-blue-600 transition-colors cursor-pointer active:opacity-70">
+                <span className="material-symbols-outlined">notifications</span>
+              </button>
+              <button className="hover:text-blue-600 transition-colors cursor-pointer active:opacity-70">
+                <span className="material-symbols-outlined">account_circle</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className={`flex-1 overflow-y-auto bg-background ${currentView === AppView.GRADING || currentView === AppView.EXAM_EDITOR ? 'flex flex-col' : 'p-container-padding'}`}>
+          <div className={currentView === AppView.GRADING || currentView === AppView.EXAM_EDITOR ? 'flex-1 flex overflow-hidden h-full' : 'max-w-6xl mx-auto space-y-gutter w-full'}>
             {currentView === AppView.DASHBOARD && (
-              <div className="space-y-8 animate-in fade-in">
-                <h2 className="text-3xl font-extrabold text-slate-900 tracking-tight">Tableau de Bord</h2>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 shadow-sm transition-all hover:shadow-md"><BookOpen className="text-blue-500 mb-4 w-10 h-10" /><h3 className="text-5xl font-black text-slate-800 tracking-tighter">{exercises.length}</h3><p className="text-xs font-black text-slate-400 uppercase mt-1">Sujets</p></div>
-                  <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 shadow-sm transition-all hover:shadow-md"><Users className="text-indigo-500 mb-4 w-10 h-10" /><h3 className="text-5xl font-black text-slate-800 tracking-tighter">{students.length}</h3><p className="text-xs font-black text-slate-400 uppercase mt-1">Élèves</p></div>
-                  <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 shadow-sm transition-all hover:shadow-md"><CheckCircle className="text-green-500 mb-4 w-10 h-10" /><h3 className="text-5xl font-black text-slate-800 tracking-tighter">{submissions.filter(s => s.status === 'graded').length}</h3><p className="text-xs font-black text-slate-400 uppercase mt-1">Corrigés</p></div>
+              <div className="animate-in fade-in space-y-gutter">
+                <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-6 mb-8">
+                  <div>
+                    <h2 className="font-headline-md text-headline-md text-on-background mb-2">Bonjour, Professeur</h2>
+                    <p className="font-body-lg text-body-lg text-on-surface-variant">Voici un aperçu de vos projets en cours et des ressources du système.</p>
+                  </div>
+                  <button onClick={resetProject} className="bg-primary text-on-primary hover:bg-primary-container hover:text-on-primary-container px-6 py-3 rounded-lg font-title-sm text-title-sm flex items-center gap-2 transition-colors shadow-sm cursor-pointer">
+                    <span className="material-symbols-outlined">add</span>
+                    Nouvelle Session
+                  </button>
+                </div>
+                
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-gutter">
+                  <div className="md:col-span-8 grid grid-cols-1 sm:grid-cols-3 gap-gutter">
+                    <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-6 flex flex-col justify-center relative overflow-hidden">
+                      <div className="absolute -right-4 -top-4 w-24 h-24 bg-primary/5 rounded-full"></div>
+                      <span className="font-label-caps text-label-caps text-secondary mb-2 uppercase">Sujets</span>
+                      <div className="font-display-lg text-display-lg text-primary">{exercises.length}</div>
+                      <div className="flex items-center gap-1 text-green-600 text-sm mt-2 font-medium">
+                        <span className="material-symbols-outlined text-[16px]">arrow_upward</span>
+                        <span>Corrigés existants</span>
+                      </div>
+                    </div>
+                    <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-6 flex flex-col justify-center relative overflow-hidden">
+                      <div className="absolute -right-4 -top-4 w-24 h-24 bg-tertiary/5 rounded-full"></div>
+                      <span className="font-label-caps text-label-caps text-secondary mb-2 uppercase">Étudiants Inscrits</span>
+                      <div className="font-display-lg text-display-lg text-tertiary">{students.length}</div>
+                      <div className="flex items-center gap-2 mt-2">
+                        <div className="w-full bg-surface-variant rounded-full h-1.5">
+                          <div className="bg-tertiary h-1.5 rounded-full" style={{ width: '100%' }}></div>
+                        </div>
+                        <span className="text-sm font-medium text-tertiary">Actifs</span>
+                      </div>
+                    </div>
+                    <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-6 flex flex-col justify-center relative overflow-hidden">
+                      <div className="absolute -right-4 -top-4 w-24 h-24 bg-primary-fixed/20 rounded-full"></div>
+                      <span className="font-label-caps text-label-caps text-secondary mb-2 uppercase">Copies Corrigées</span>
+                      <div className="font-display-lg text-display-lg text-on-background">{submissions.filter(s => s.status === 'graded').length}<span className="text-xl text-secondary">/{submissions.length || 0}</span></div>
+                      <div className="text-sm text-secondary mt-2 font-medium">Sur l'ensemble des soumissions</div>
+                    </div>
+                  </div>
+                  
+                  <div className="md:col-span-4 bg-surface-container-lowest border border-outline-variant rounded-xl p-6 flex flex-col">
+                    <div className="flex items-center gap-2 mb-6 border-b border-outline-variant pb-4">
+                      <span className="material-symbols-outlined text-primary">monitoring</span>
+                      <h3 className="font-title-sm text-title-sm text-on-background">Monitorage des Ressources</h3>
+                    </div>
+                    <div className="space-y-6 flex-1">
+                      <div>
+                        <div className="flex justify-between items-end mb-2">
+                          <div>
+                            <span className="block font-label-caps text-label-caps text-secondary uppercase mb-1">Espace de Stockage</span>
+                            <span className="font-body-md text-body-md font-medium">{storageStatus.usedMB} MB / {TOTAL_QUOTA_MB} MB</span>
+                          </div>
+                          <span className="font-body-md text-body-md text-error font-medium">{storageStatus.percentage}%</span>
+                        </div>
+                        <div className="w-full bg-surface-variant rounded-full h-2">
+                          <div className={`h-2 rounded-full ${storageStatus.percentage > 90 ? 'bg-error' : 'bg-primary'}`} style={{ width: `${storageStatus.percentage}%` }}></div>
+                        </div>
+                        <p className="text-xs text-secondary mt-2">{storageStatus.percentage > 90 ? 'Approche de la limite autorisée.' : 'Espace de stockage amplement suffisant.'}</p>
+                      </div>
+                      <div>
+                        <div className="flex justify-between items-end mb-2">
+                          <div>
+                            <span className="block font-label-caps text-label-caps text-secondary uppercase mb-1">Requêtes API</span>
+                            <span className="font-body-md text-body-md font-medium">{getApiUsageCount()} requêtes</span>
+                          </div>
+                          <span className="font-body-md text-body-md text-primary font-medium"></span>
+                        </div>
+                        <div className="w-full bg-surface-variant rounded-full h-2">
+                          <div className="bg-primary h-2 rounded-full" style={{ width: '42%' }}></div>
+                        </div>
+                        <p className="text-xs text-secondary mt-2">Basé sur l'utilisation du cache locale.</p>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
 
             {currentView === AppView.EXAM_EDITOR && (
-              <div className="animate-in fade-in">
-                {editorMode === 'list' ? (
-                  <div className="space-y-6">
-                    <div className="flex justify-between items-center">
-                      <h2 className="text-3xl font-extrabold text-slate-900 tracking-tight">Banque d'Examens</h2>
-                      <Button onClick={() => { setEditorMode('create'); setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); }} variant="gradient" className="gap-2 px-6"><Plus className="w-5 h-5" /> Nouveau</Button>
+              <div className="animate-in fade-in flex flex-col h-full">
+                <div className="mb-gutter shrink-0">
+                  <h1 className="font-headline-md text-headline-md text-on-surface mb-2">Sujets & Banque d'Examens</h1>
+                  <p className="font-body-md text-body-md text-on-surface-variant">Créez, importez et modifiez les sujets d'examens et leurs barèmes.</p>
+                </div>
+
+                <div className="flex flex-col lg:flex-row gap-gutter h-full min-h-0">
+                  {/* Left Pane: Bibliothèque */}
+                  <div className="w-full lg:w-[320px] bg-surface-container-lowest border border-outline-variant rounded-xl flex flex-col shrink-0 overflow-hidden">
+                    <div className="p-4 border-b border-outline-variant flex items-center justify-between shrink-0 bg-surface-container-lowest sticky top-0 z-10">
+                      <h2 className="font-title-sm text-title-sm text-on-surface">Bibliothèque</h2>
+                      <button onClick={() => { setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); setEditorMode('create'); }} className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:bg-primary-container hover:text-on-primary-container transition-colors shadow-sm" title="Créer un nouveau sujet">
+                        <span className="material-symbols-outlined text-[18px]">add</span>
+                      </button>
                     </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    <div className="overflow-y-auto flex-1 grading-scroll p-2">
                       {exercises.map(ex => (
-                        <div key={ex.id} className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm group hover:border-blue-400 transition-all">
-                           <div className="flex justify-between items-start mb-4">
-                              <div className="w-12 h-12 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600"><FileCheck className="w-6 h-6" /></div>
-                              <div className="flex gap-1"><button onClick={() => handleEditExercise(ex)} className="p-2 text-slate-300 hover:text-blue-500"><PenTool className="w-4 h-4" /></button><button onClick={() => setExercises(exercises.filter(e => e.id !== ex.id))} className="p-2 text-slate-300 hover:text-red-500"><Trash2 className="w-4 h-4" /></button></div>
-                           </div>
-                           <h3 className="font-bold text-slate-900 mb-4 line-clamp-2">{ex.title}</h3>
-                           <p className="text-[10px] font-black text-slate-400 uppercase">{ex.questions.length} Questions</p>
+                        <div key={ex.id} className={`p-3 rounded-lg mb-1 flex items-start gap-3 cursor-pointer transition-colors ${editingId === ex.id ? 'bg-primary/10 border border-primary/20' : 'hover:bg-surface-container border border-transparent'}`} onClick={() => handleEditExercise(ex)}>
+                          <div className="w-10 h-10 rounded-lg bg-surface-container-high border border-surface-variant flex items-center justify-center shrink-0 text-secondary">
+                            <span className="material-symbols-outlined text-[20px]">assignment</span>
+                          </div>
+                          <div className="flex-1 min-w-0 pr-2">
+                            <h3 className="font-title-sm text-sm text-on-surface truncate mb-0.5">{ex.title}</h3>
+                            <div className="flex items-center justify-between">
+                              <p className="font-body-md text-[11px] text-on-surface-variant">{ex.questions.length} questions</p>
+                            </div>
+                          </div>
+                          <button onClick={(e) => { e.stopPropagation(); setExercises(exercises.filter(x => x.id !== ex.id)); if(editingId === ex.id) { setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); } }} className="text-secondary hover:text-error opacity-0 group-hover:opacity-100 transition-opacity p-1">
+                            <span className="material-symbols-outlined text-[16px]">delete</span>
+                          </button>
                         </div>
                       ))}
-                      {exercises.length === 0 && <div className="col-span-full py-24 text-center text-slate-400 italic">Aucun examen créé.</div>}
+                      {exercises.length === 0 && <div className="p-8 text-center text-on-surface-variant text-sm border-2 border-dashed border-outline-variant rounded-lg mt-4 mx-2">Aucun examen créé.</div>}
                     </div>
                   </div>
-                ) : (
-                  <div className="space-y-8 pb-20">
-                     <div className="flex items-center gap-4">
-                        <button onClick={() => setEditorMode('list')} className="p-3 bg-white rounded-2xl border border-slate-200"><ArrowLeft className="w-5 h-5 text-slate-600" /></button>
-                        <h2 className="text-2xl font-bold text-slate-900">{editingId ? 'Modifier' : 'Nouveau'} Sujet</h2>
-                     </div>
-                     <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-                        <div className="lg:col-span-1 space-y-6">
-                           <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm"><Input label="Titre de l'examen" value={exerciseTitle} onChange={e => setExerciseTitle(e.target.value)} /></div>
-                           <div className="bg-slate-900 rounded-3xl p-6 text-white shadow-xl">
-                              <div className="flex items-center gap-2 mb-4 text-xs font-black uppercase text-blue-400"><Sparkles className="w-4 h-4" /> Extraction IA</div>
-                              <textarea className="w-full h-40 p-4 bg-slate-800 border-none rounded-2xl text-[11px] outline-none mb-4 resize-none" placeholder="Collez l'énoncé brut ici..." value={bulkText} onChange={e => setBulkText(e.target.value)} />
-                              <Button variant="gradient" className="w-full text-xs" isLoading={isParsing} disabled={!bulkText.trim()} onClick={async () => {
-                                setIsParsing(true); try { 
-                                  const q = await parseExamContent(bulkText, selectedExtractionType, 2, 0.5); 
-                                  setStagedQuestions([...stagedQuestions, ...q]); setBulkText(''); 
-                                } catch (err: any) { alert("Erreur."); } finally { setIsParsing(false); }
-                              }}>Analyser</Button>
-                           </div>
-                        </div>
-                        <div className="lg:col-span-2 space-y-4">
-                           {stagedQuestions.map((q, idx) => (
-                             <div key={q.id} className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm relative group hover:border-blue-300 transition-all">
-                                <button onClick={() => setStagedQuestions(stagedQuestions.filter(x => x.id !== q.id))} className="absolute top-4 right-4 text-slate-200 hover:text-red-500 p-2"><X className="w-4 h-4" /></button>
-                                <div className="flex gap-4">
-                                   <div className="w-10 h-10 bg-slate-50 rounded-xl flex items-center justify-center text-xs font-black text-slate-300 shrink-0">{idx+1}</div>
-                                   <div className="flex-1 space-y-4">
-                                      <textarea className="w-full bg-slate-50 border-none rounded-xl p-4 text-sm font-semibold outline-none" value={q.text} onChange={e => { const n = [...stagedQuestions]; n[idx].text = e.target.value; setStagedQuestions(n); }} />
-                                      <div className="bg-slate-50 p-4 rounded-2xl flex items-center justify-between">
-                                         <div className="flex items-center gap-3">
-                                            <span className="text-[10px] font-black uppercase text-slate-400">Points :</span>
-                                            <input type="number" className="w-12 bg-white border border-slate-200 rounded px-2 py-1 text-[10px] font-bold" value={q.maxPoints} onChange={e => { const n = [...stagedQuestions]; n[idx].maxPoints = parseFloat(e.target.value) || 0; setStagedQuestions(n); }} />
-                                         </div>
-                                         <Button variant="secondary" className="text-[9px] py-1 px-3" onClick={async () => { const a = await solveQuestion(q); const n = [...stagedQuestions]; n[idx].correctAnswer = a; setStagedQuestions(n); }}>Résoudre par IA</Button>
-                                      </div>
-                                      <textarea className="w-full bg-white border border-slate-200 rounded-xl p-3 text-xs outline-none" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Corrigé type..." />
-                                   </div>
-                                </div>
+
+                  {/* Right Pane: Editor */}
+                  <div className="flex-1 bg-surface-container-lowest border border-outline-variant rounded-xl flex flex-col overflow-hidden min-h-0 relative">
+                    <div className="p-6 border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest sticky top-0 z-10 shrink-0">
+                      <div className="flex-1 min-w-0 mr-4 flex items-center gap-3">
+                         <span className="material-symbols-outlined text-secondary text-2xl">edit_document</span>
+                         <input type="text" placeholder="Titre de l'examen..." className="w-full font-headline-md text-headline-md text-on-surface bg-transparent outline-none border-none placeholder:text-outline" value={exerciseTitle} onChange={e => setExerciseTitle(e.target.value)} />
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                         <button onClick={() => { setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); setEditorMode('list'); }} className="px-4 py-2 border border-outline-variant text-on-surface text-sm font-title-sm hover:bg-surface-container transition-colors rounded-lg">Fermer</button>
+                         <button onClick={() => {
+                            if (!exerciseTitle.trim()) return alert("Titre requis.");
+                            if (editingId) { setExercises(exercises.map(ex => ex.id === editingId ? { ...ex, title: exerciseTitle, questions: [...stagedQuestions] } : ex)); } 
+                            else { setExercises([...exercises, { id: generateId(), title: exerciseTitle, createdAt: new Date(), questions: [...stagedQuestions] }]); }
+                            setEditingId(null); setExerciseTitle(''); setStagedQuestions([]);
+                         }} className="px-4 py-2 bg-primary text-on-primary font-title-sm text-sm hover:bg-primary-container hover:text-on-primary-container transition-colors rounded-lg flex items-center gap-2 shadow-sm">
+                            <span className="material-symbols-outlined text-[18px]">save</span>
+                            Enregistrer
+                         </button>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto p-4 md:p-8 grading-scroll max-w-5xl mx-auto w-full">
+                      <div className="space-y-gutter">
+                         
+                         {/* Extraction GenAI Section */}
+                         <div className="bg-surface-container border border-outline-variant rounded-xl p-6 shadow-sm overflow-hidden relative">
+                             <div className="absolute top-0 right-0 w-32 h-32 bg-primary/5 rounded-bl-full pointer-events-none"></div>
+                             <div className="flex items-center gap-2 mb-4 text-primary font-title-sm text-sm">
+                                <span className="material-symbols-outlined">auto_awesome</span> Extraction par IA
                              </div>
-                           ))}
-                           <Button variant="secondary" className="w-full py-4 border-dashed border-2 rounded-[2rem]" onClick={() => setStagedQuestions([...stagedQuestions, { id: crypto.randomUUID(), number: `${stagedQuestions.length + 1}`, text: '', type: QuestionType.TEXT, maxPoints: 2, correctAnswer: '' }])}><Plus className="w-4 h-4 mr-2" /> Ajouter une question</Button>
-                        </div>
-                     </div>
-                     <div className="fixed bottom-8 left-1/2 -translate-x-1/2 w-full max-w-sm px-4 z-40">
-                        <Button variant="primary" className="w-full py-4 rounded-2xl font-black shadow-2xl" onClick={() => {
-                          if (!exerciseTitle.trim()) return alert("Titre requis.");
-                          if (editingId) { setExercises(exercises.map(ex => ex.id === editingId ? { ...ex, title: exerciseTitle, questions: [...stagedQuestions] } : ex)); } 
-                          else { setExercises([...exercises, { id: crypto.randomUUID(), title: exerciseTitle, createdAt: new Date(), questions: [...stagedQuestions] }]); }
-                          setEditorMode('list'); setEditingId(null);
-                        }}><Save className="w-4 h-4 mr-2" /> Enregistrer le sujet</Button>
-                     </div>
+                             
+                             <div className="flex gap-2 mb-4 bg-surface-container-highest p-1 rounded-lg w-max">
+                                <button onClick={() => setSelectedExtractionType(QuestionType.MULTIPLE_CHOICE)} className={`px-4 py-1.5 rounded-md text-xs font-title-sm transition-all ${selectedExtractionType === QuestionType.MULTIPLE_CHOICE ? 'bg-surface-container-lowest text-on-surface shadow-sm' : 'text-on-surface-variant hover:text-on-surface'}`}>QCM</button>
+                                <button onClick={() => setSelectedExtractionType(QuestionType.TEXT)} className={`px-4 py-1.5 rounded-md text-xs font-title-sm transition-all ${selectedExtractionType === QuestionType.TEXT ? 'bg-surface-container-lowest text-on-surface shadow-sm' : 'text-on-surface-variant hover:text-on-surface'}`}>Texte</button>
+                             </div>
+
+                             <textarea className="w-full h-32 p-4 bg-surface-container-lowest border border-outline-variant rounded-xl text-sm outline-none focus:border-primary resize-none placeholder:text-outline font-body-md text-on-surface" placeholder="Collez le texte brut de votre examen ici. L'IA va scanner et extraire les questions automatiquement..." value={bulkText} onChange={e => setBulkText(e.target.value)} />
+                             
+                             <div className="flex justify-end mt-4">
+                               <button disabled={!bulkText.trim() || isParsing} onClick={async () => {
+                                 setIsParsing(true); try { 
+                                   const q = await parseExamContent(bulkText, selectedExtractionType, 2, 0); 
+                                   setStagedQuestions([...stagedQuestions, ...q]); setBulkText(''); 
+                                 } catch (err: any) { alert("Erreur."); } finally { setIsParsing(false); }
+                               }} className="px-6 py-2 bg-secondary text-on-secondary hover:bg-secondary-container hover:text-on-secondary-container rounded-lg font-title-sm text-sm transition-colors flex items-center gap-2 disabled:opacity-50">
+                                   {isParsing ? <span className="material-symbols-outlined animate-spin">refresh</span> : <span className="material-symbols-outlined text-[18px]">document_scanner</span>}
+                                   {isParsing ? 'Analyse...' : 'Lancer l\'extraction'}
+                               </button>
+                             </div>
+                         </div>
+
+                         {/* Questions List */}
+                         <div className="space-y-4">
+                            {stagedQuestions.map((q, idx) => (
+                               <div key={q.id} className="bg-surface-container-lowest border border-outline-variant rounded-xl p-5 shadow-sm relative group hover:border-outline transition-colors">
+                                   <button onClick={() => setStagedQuestions(stagedQuestions.filter(x => x.id !== q.id))} className="absolute top-4 right-4 text-on-surface-variant hover:text-error p-1 transition-colors bg-surface-container hover:bg-error/10 rounded-full"><span className="material-symbols-outlined text-[18px]">close</span></button>
+                                   
+                                   <div className="flex gap-4">
+                                      <div className="w-10 h-10 bg-primary/10 rounded-lg flex items-center justify-center text-primary font-title-sm text-sm shrink-0 border border-primary/20">{idx+1}</div>
+                                      <div className="flex-1 space-y-4 min-w-0">
+                                         
+                                         <div className="flex items-center justify-between gap-4">
+                                            <textarea className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg p-3 text-sm font-body-lg text-on-surface outline-none focus:border-primary resize-none placeholder:text-outline" value={q.text} onChange={e => { const n = [...stagedQuestions]; n[idx].text = e.target.value; setStagedQuestions(n); }} placeholder="Enoncé de la question..." />
+                                            <select value={q.type} onChange={e => { const n = [...stagedQuestions]; n[idx].type = e.target.value as QuestionType; setStagedQuestions(n); }} className="p-2 bg-surface-container rounded-lg text-sm font-title-sm outline-none border border-outline-variant text-on-surface">
+                                              <option value={QuestionType.MULTIPLE_CHOICE}>QCM</option>
+                                              <option value={QuestionType.TEXT}>Texte / Ouverte</option>
+                                            </select>
+                                         </div>
+
+                                         {q.type === QuestionType.MULTIPLE_CHOICE && (
+                                            <div className="bg-surface-container p-4 rounded-xl border border-outline-variant">
+                                               <label className="text-xs font-label-caps text-secondary block mb-3 uppercase">Options de réponse</label>
+                                               <div className="space-y-2">
+                                                 {(q.options || []).map((opt, oIdx) => (
+                                                   <div key={oIdx} className="flex gap-2">
+                                                     <input className="flex-1 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface" value={opt} onChange={e => { const n = [...stagedQuestions]; const opts = [...(n[idx].options || [])]; opts[oIdx] = e.target.value; n[idx].options = opts; setStagedQuestions(n); }} />
+                                                     <button onClick={() => { const n = [...stagedQuestions]; const opts = [...(n[idx].options || [])]; opts.splice(oIdx, 1); n[idx].options = opts; setStagedQuestions(n); }} className="text-on-surface-variant hover:text-error p-2"><span className="material-symbols-outlined text-[18px]">delete</span></button>
+                                                   </div>
+                                                 ))}
+                                                 <button onClick={() => { const n = [...stagedQuestions]; n[idx].options = [...(n[idx].options || []), "Nouvelle option"]; setStagedQuestions(n); }} className="text-sm font-title-sm text-primary flex items-center gap-1 hover:text-primary-container px-2 py-1 mt-2 rounded transition-colors"><span className="material-symbols-outlined text-[16px]">add_circle</span> Ajouter une option</button>
+                                               </div>
+                                            </div>
+                                         )}
+
+                                         <div className="bg-surface-container p-4 rounded-xl flex items-center justify-between border border-outline-variant">
+                                            <div className="flex items-center gap-3">
+                                               <span className="text-xs font-label-caps text-on-surface-variant uppercase">Points max:</span>
+                                               <input type="number" className="w-16 bg-surface-container-lowest border border-outline-variant rounded px-2 py-1 text-sm font-title-sm text-on-surface outline-none focus:border-primary text-center" value={q.maxPoints} onChange={e => { const n = [...stagedQuestions]; n[idx].maxPoints = parseFloat(e.target.value) || 0; setStagedQuestions(n); }} />
+                                            </div>
+                                            <div className="flex gap-2">
+                                               <button onClick={async () => { const a = await solveQuestion(q); const n = [...stagedQuestions]; n[idx].correctAnswer = a; setStagedQuestions(n); }} className="px-3 py-1.5 bg-surface-container-lowest border border-outline-variant text-on-surface text-xs font-title-sm rounded-lg hover:bg-surface-container transition-colors shadow-sm flex items-center gap-1"><span className="material-symbols-outlined text-[16px]">psychology</span> Réponse IA</button>
+                                               <button onClick={async () => { 
+                                                 if(!q.correctAnswer.trim()) return alert("Générez ou saisissez une réponse d'abord.");
+                                                 const r = await refineCorrectAnswer(q.correctAnswer); 
+                                                 const n = [...stagedQuestions]; n[idx].correctAnswer = r; setStagedQuestions(n); 
+                                               }} className="px-3 py-1.5 bg-tertiary-container text-on-tertiary-container text-xs font-title-sm rounded-lg hover:brightness-95 transition-all shadow-sm flex items-center gap-1"><span className="material-symbols-outlined text-[16px]">auto_fix_high</span> Affiner</button>
+                                            </div>
+                                         </div>
+
+                                         {q.type === QuestionType.TEXT && (
+                                            <>
+                                              <textarea className="w-full bg-surface-container-lowest border-2 border-outline-variant rounded-xl p-4 text-sm outline-none focus:border-primary min-h-[100px] resize-none font-body-md text-on-surface mb-2" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Saisissez ou générez le corrigé type..." />
+                                              
+                                              <div className="bg-surface-container p-4 rounded-xl border border-outline-variant mt-2">
+                                                <label className="text-xs font-label-caps text-secondary block mb-3 uppercase">Critères de correction (Grille)</label>
+                                                <div className="space-y-2">
+                                                  {(q.criteria || []).map((crit, cIdx) => (
+                                                    <div key={crit.id} className="flex gap-2">
+                                                      <input className="flex-1 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface" placeholder="Description du critère (ex: Identification correcte...)" value={crit.text} onChange={e => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits[cIdx].text = e.target.value; n[idx].criteria = crits; setStagedQuestions(n); }} />
+                                                      <input type="number" className="w-20 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface text-center" placeholder="Points" value={crit.points} onChange={e => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits[cIdx].points = parseFloat(e.target.value) || 0; n[idx].criteria = crits; setStagedQuestions(n); }} />
+                                                      <button onClick={() => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits.splice(cIdx, 1); n[idx].criteria = crits; setStagedQuestions(n); }} className="text-on-surface-variant hover:text-error p-2"><span className="material-symbols-outlined text-[18px]">delete</span></button>
+                                                    </div>
+                                                  ))}
+                                                  <button onClick={() => { const n = [...stagedQuestions]; n[idx].criteria = [...(n[idx].criteria || []), { id: generateId(), text: '', points: 1 }]; setStagedQuestions(n); }} className="text-sm font-title-sm text-green-600 flex items-center gap-1 hover:text-green-700 px-2 py-1 mt-2 rounded transition-colors"><span className="material-symbols-outlined text-[16px]">add</span> Ajouter un critère</button>
+                                                </div>
+                                              </div>
+                                            </>
+                                         )}
+                                         {q.type === QuestionType.MULTIPLE_CHOICE && (
+                                            <input type="text" className="w-full bg-surface-container-lowest border-2 border-outline-variant rounded-xl p-3 text-sm outline-none focus:border-primary font-body-md text-on-surface" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Indiquez la ou les bonnes réponses..." />
+                                         )}
+
+                                      </div>
+                                   </div>
+                               </div>
+                            ))}
+                            
+                            <button onClick={() => setStagedQuestions([...stagedQuestions, { id: generateId(), number: `${stagedQuestions.length + 1}`, text: '', type: QuestionType.TEXT, maxPoints: 2, correctAnswer: '', options: [] }])} className="w-full py-6 border-2 border-dashed border-outline-variant rounded-xl text-secondary font-title-sm flex flex-col items-center justify-center hover:border-primary hover:text-primary transition-colors bg-surface-container-lowest hover:bg-primary/5">
+                               <span className="material-symbols-outlined text-[24px] mb-2">add_circle</span>
+                               Ajouter une question manuellement
+                            </button>
+                         </div>
+
+                      </div>
+                    </div>
                   </div>
-                )}
+                </div>
               </div>
             )}
 
             {currentView === AppView.STUDENTS && (
-              <div className="space-y-8 animate-in fade-in pb-20">
-                 <div className="flex justify-between items-center">
-                   <h2 className="text-3xl font-extrabold text-slate-900 tracking-tight">Gestion des Étudiants</h2>
-                   <div className="flex gap-2">
-                      <Button variant="secondary" onClick={exportGlobalGradesCSV} className="gap-2"><FileSpreadsheet className="w-4 h-4" /> Export CSV Classe</Button>
-                      <Button variant="primary" className="gap-2" onClick={() => {
-                        const name = prompt("Nom de l'étudiant ?");
-                        if(name) setStudents([...students, { id: crypto.randomUUID(), name }]);
-                      }}><Plus className="w-4 h-4" /> Nouvel Étudiant</Button>
-                   </div>
-                 </div>
+              <div className="space-y-8 animate-in fade-in h-full flex flex-col">
+                  
+                <div className="flex justify-between items-end mb-gutter shrink-0">
+                  <div>
+                    <h1 className="font-headline-md text-headline-md text-on-surface mb-2">Gestion des Candidats</h1>
+                    <p className="font-body-md text-body-md text-on-surface-variant">Importez vos listes d'étudiants et suivez l'avancement des notations.</p>
+                  </div>
+                  <div className="flex gap-3">
+                    <button onClick={exportGlobalGradesExcel} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
+                      <span className="material-symbols-outlined text-secondary text-sm">table_view</span>
+                      Export Excel
+                    </button>
+                    <button onClick={exportGlobalGradesCSV} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
+                      <span className="material-symbols-outlined text-secondary text-sm">description</span>
+                      Export CSV
+                    </button>
+                    <input type="file" ref={fileStudentImportRef} className="hidden" accept=".txt,.csv" onChange={importStudentList} />
+                  </div>
+                </div>
 
-                 <div className="space-y-4">
-                    {students.map(s => {
-                      const validSubmissions = submissions.filter(sub => 
-                        sub.studentId === s.id && sub.status === 'graded' && exercises.some(ex => ex.id === sub.exerciseId)
-                      );
-                      const totalScore = validSubmissions.reduce((acc, sub) => acc + (Object.values(sub.results) as GradingResult[]).reduce((subAcc, r) => subAcc + (r.score || 0), 0), 0);
-                      const totalMax = validSubmissions.reduce((acc, sub) => {
-                        const ex = exercises.find(e => e.id === sub.exerciseId);
-                        return acc + (ex?.questions.reduce((qAcc, q) => qAcc + q.maxPoints, 0) || 0);
-                      }, 0);
+                <div className="grid grid-cols-12 gap-gutter flex-1 min-h-0">
+                  {/* Importation Section (Bento Block) */}
+                  <div className="col-span-12 lg:col-span-4 bg-surface-container-lowest border border-outline-variant rounded-xl p-6 shadow-sm flex flex-col h-full">
+                    <div className="flex items-center justify-between mb-6">
+                      <h2 className="font-title-sm text-title-sm text-on-surface flex items-center gap-2">
+                        <span className="material-symbols-outlined text-primary">upload_file</span>
+                        Importation des Candidats
+                      </h2>
+                    </div>
 
-                      return (
-                        <div key={s.id} className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm group hover:border-blue-200 transition-all">
-                          <div className="flex justify-between items-center mb-6">
-                            <div className="flex items-center gap-3"><div className="w-10 h-10 bg-slate-100 rounded-xl flex items-center justify-center text-slate-400 group-hover:text-blue-600 transition-colors"><Users className="w-5 h-5" /></div><span className="font-bold text-slate-800 text-lg">{s.name}</span></div>
-                            <div className="flex items-center gap-6">
-                              <div className="text-right"><span className="text-[10px] font-black text-slate-400 uppercase block">Total (Corrigés)</span><span className="text-xl font-black text-blue-600">{totalScore.toFixed(1)} <span className="text-sm font-normal text-slate-300">/ {totalMax.toFixed(1)} pts</span></span></div>
-                              <button onClick={() => setStudents(students.filter(x => x.id !== s.id))} className="text-red-400 opacity-0 group-hover:opacity-100 transition-opacity p-2"><Trash2 className="w-4 h-4" /></button>
+                    <div className="flex p-1 bg-surface-container rounded-lg mb-6 shrink-0">
+                      <button onClick={() => { setIsBulkAddingStudent(false); setIsAddingStudent(false); }} className={`flex-1 py-1.5 text-xs font-title-sm transition-all ${!isBulkAddingStudent && !isAddingStudent ? 'bg-surface-container-lowest shadow text-on-surface rounded-DEFAULT' : 'text-on-surface-variant hover:text-on-surface'}`}>CSV / TXT</button>
+                      <button onClick={() => { setIsBulkAddingStudent(true); setIsAddingStudent(false); }} className={`flex-1 py-1.5 text-xs font-title-sm transition-all ${isBulkAddingStudent ? 'bg-surface-container-lowest shadow text-on-surface rounded-DEFAULT' : 'text-on-surface-variant hover:text-on-surface'}`}>Saisie Liste</button>
+                      <button onClick={() => { setIsAddingStudent(true); setIsBulkAddingStudent(false); }} className={`flex-1 py-1.5 text-xs font-title-sm transition-all ${isAddingStudent ? 'bg-surface-container-lowest shadow text-on-surface rounded-DEFAULT' : 'text-on-surface-variant hover:text-on-surface'}`}>Unique</button>
+                    </div>
+
+                    {!isBulkAddingStudent && !isAddingStudent && (
+                      <div onClick={() => fileStudentImportRef.current?.click()} className="flex-1 border-2 border-dashed border-outline-variant rounded-lg bg-surface-bright flex flex-col items-center justify-center p-8 text-center hover:border-primary hover:bg-primary-fixed/20 transition-colors cursor-pointer group">
+                        <div className="w-12 h-12 rounded-full bg-surface-container flex items-center justify-center mb-4 group-hover:bg-primary-fixed transition-colors">
+                          <span className="material-symbols-outlined text-secondary group-hover:text-primary transition-colors">cloud_upload</span>
+                        </div>
+                        <p className="font-body-md text-body-md text-on-surface font-medium mb-1">Glissez votre fichier ici</p>
+                        <p className="font-body-md text-xs text-on-surface-variant mb-4">Format .csv ou .txt accepté</p>
+                        <button className="px-4 py-2 border border-outline-variant text-on-surface text-xs font-title-sm rounded-lg hover:bg-surface-container transition-colors">
+                            Parcourir les fichiers
+                        </button>
+                      </div>
+                    )}
+                    
+                    {isBulkAddingStudent && (
+                      <div className="flex-1 flex flex-col gap-4">
+                        <textarea 
+                          className="flex-1 p-4 border border-outline-variant rounded-lg bg-surface-bright font-body-md text-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary resize-none" 
+                          placeholder="Jean Dupont&#10;Marie Curie&#10;Albert Einstein"
+                          value={bulkStudentNames}
+                          onChange={e => setBulkStudentNames(e.target.value)}
+                        />
+                        <button onClick={handleBulkAddStudents} disabled={!bulkStudentNames.trim()} className="w-full bg-primary text-on-primary py-2 rounded-lg font-title-sm text-sm disabled:opacity-50 hover:bg-primary-container hover:text-on-primary-container transition-colors">Ajouter la liste</button>
+                      </div>
+                    )}
+
+                    {isAddingStudent && (
+                      <div className="flex-1 flex flex-col gap-4">
+                        <div className="space-y-2">
+                           <label className="font-label-caps text-label-caps text-on-surface-variant">Nom du candidat</label>
+                           <input 
+                             type="text"
+                             className="w-full p-3 border border-outline-variant rounded-lg font-body-md text-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                             placeholder="Ex: Jean Dupont"
+                             value={newStudentName}
+                             onChange={e => setNewStudentName(e.target.value)}
+                             onKeyDown={e => e.key === 'Enter' && handleAddStudent()}
+                           />
+                        </div>
+                        <button onClick={handleAddStudent} disabled={!newStudentName.trim()} className="w-full bg-primary text-on-primary py-2 rounded-lg font-title-sm text-sm disabled:opacity-50 mt-auto hover:bg-primary-container hover:text-on-primary-container transition-colors">Ajouter l'étudiant</button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Grille de Notation Section */}
+                  <div className="col-span-12 lg:col-span-8 flex flex-col h-full min-h-0">
+                    <div className="flex items-center justify-between mb-4 shrink-0">
+                      <h2 className="font-title-sm text-title-sm text-on-surface">Grille de notation ({students.length} inscrits)</h2>
+                      <div className="flex gap-2">
+                        <span className="px-3 py-1 bg-secondary-fixed text-on-secondary-fixed-variant rounded-full font-label-caps text-label-caps flex items-center gap-1 border border-secondary-fixed-dim">
+                          <span className="w-2 h-2 rounded-full bg-primary block"></span>
+                          {students.filter(s => submissions.some(sub => sub.studentId === s.id && sub.status === 'graded')).length} Corrigés
+                        </span>
+                        <span className="px-3 py-1 bg-surface-variant text-on-surface-variant rounded-full font-label-caps text-label-caps flex items-center gap-1 border border-outline-variant">
+                          <span className="w-2 h-2 rounded-full bg-outline block"></span>
+                          {students.filter(s => !submissions.some(sub => sub.studentId === s.id && sub.status === 'graded')).length} En attente
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 auto-rows-max overflow-y-auto pr-2 grading-scroll" style={{ maxHeight: 'calc(100vh - 240px)' }}>
+                      {students.map(s => {
+                        const validSubmissions = submissions.filter(sub => sub.studentId === s.id && sub.status === 'graded' && exercises.some(ex => ex.id === sub.exerciseId));
+                        const totalScore = validSubmissions.reduce((acc, sub) => acc + getSubmissionScore(sub), 0);
+                        const totalMax = exercises.reduce((acc, ex) => acc + ex.questions.reduce((qAcc, q) => qAcc + q.maxPoints, 0), 0);
+                        const isGraded = validSubmissions.length > 0;
+                        const needsReview = validSubmissions.some(sub => sub.adjustedScore === undefined && Object.entries(sub.results).some(([qId, r]) => {
+                            const q = exercises.find(e => e.id === sub.exerciseId)?.questions.find(qy => qy.id === qId);
+                            return q && (r as GradingResult).score < q.maxPoints / 2;
+                        }));
+                        
+                        return (
+                          <div key={s.id} onClick={(e) => { 
+                             if ((e.target as HTMLElement).tagName.toLowerCase() === 'input' || (e.target as HTMLElement).tagName.toLowerCase() === 'button') return;
+                             setSelectedStudentForGrading(s.id); 
+                             setCurrentView(AppView.GRADING); 
+                          }} className={`bg-surface-container-lowest border border-outline-variant rounded-xl p-5 hover:border-outline transition-colors group cursor-pointer relative overflow-hidden flex flex-col justify-between ${!isGraded ? 'opacity-80' : ''}`}>
+                            {needsReview && (
+                               <div className="absolute top-0 right-0 w-8 h-8 bg-error/10 flex items-start justify-end p-1 rounded-bl-xl">
+                                  <span className="w-2 h-2 rounded-full bg-error"></span>
+                               </div>
+                            )}
+                            <div className="flex justify-between items-start mb-4">
+                              <div className="flex items-center gap-3">
+                                <div className="w-10 h-10 rounded-full bg-surface-container border border-surface-variant flex items-center justify-center overflow-hidden shrink-0">
+                                  <span className="font-title-sm text-on-surface-variant">{s.name.split(' ').map(n=>n[0]).join('').substring(0, 2).toUpperCase()}</span>
+                                </div>
+                                <div className="overflow-hidden">
+                                  <h3 className="font-title-sm text-on-surface text-sm truncate">{s.name}</h3>
+                                  <p className="font-body-md text-xs text-on-surface-variant truncate">ID: {s.id}</p>
+                                </div>
+                              </div>
+                              {isGraded ? (
+                                needsReview ? (
+                                    <span className="px-2 py-1 bg-surface-variant text-on-surface-variant rounded-DEFAULT font-label-caps text-[10px] flex items-center gap-1 shrink-0 mr-4">
+                                      <span className="material-symbols-outlined text-[12px]">edit</span> Révision req.
+                                    </span>
+                                ) : (
+                                    <span className="px-2 py-1 bg-secondary-fixed text-on-secondary-fixed-variant rounded-DEFAULT font-label-caps text-[10px] flex items-center gap-1 shrink-0">
+                                      <span className="material-symbols-outlined text-[12px]">done_all</span> Noté
+                                    </span>
+                                )
+                              ) : (
+                                  <span className="px-2 py-1 bg-surface-variant text-on-surface-variant rounded-DEFAULT font-label-caps text-[10px] flex items-center gap-1 shrink-0">
+                                    <span className="material-symbols-outlined text-[12px]">pending</span> En attente
+                                  </span>
+                              )}
+                            </div>
+                            
+                            <div className="flex items-end gap-2 mb-4 pb-4 border-b border-surface-variant">
+                              {isGraded ? (
+                                 <span className="font-display-lg text-3xl font-bold text-primary">{totalScore.toFixed(1)}</span>
+                              ) : (
+                                 <div className="flex items-center gap-3 w-full">
+                                    <div className="w-full bg-surface-container rounded-full h-1.5 flex-1">
+                                       <div className="bg-outline w-1/3 h-1.5 rounded-full"></div>
+                                    </div>
+                                    <span className="font-body-md text-xs text-on-surface-variant whitespace-nowrap">IA en cours</span>
+                                 </div>
+                              )}
+                              {isGraded && <span className="font-body-md text-sm text-on-surface-variant mb-1">/ {totalMax}</span>}
+                              
+                              <button onClick={(e) => { e.stopPropagation(); setStudents(students.filter(x => x.id !== s.id)); }} className="ml-auto text-secondary hover:text-error transition-colors p-1 opacity-0 group-hover:opacity-100"><Trash2 className="w-4 h-4" /></button>
+                            </div>
+                            
+                            <div className={`space-y-2 ${!isGraded ? 'opacity-50' : ''}`}>
+                               {exercises.map(ex => {
+                                  const sub = validSubmissions.find(sub => sub.exerciseId === ex.id);
+                                  const exScore = sub ? getSubmissionScore(sub) : null;
+                                  const exMax = ex.questions.reduce((a, q) => a + q.maxPoints, 0);
+                                  const isEditingThis = editingAdjustedScore?.sId === s.id && editingAdjustedScore?.eId === ex.id;
+                                  return (
+                                    <div key={ex.id} className="flex flex-col text-xs font-code-grading">
+                                        <div className="flex justify-between items-center group/edit">
+                                          <span className="text-on-surface-variant truncate pr-2 flex-1" title={ex.title}>{ex.title}</span>
+                                          {isEditingThis ? (
+                                            <div className="flex items-center gap-1 shrink-0">
+                                              <input 
+                                                type="number" step="0.5" 
+                                                className="w-12 bg-white border border-primary rounded p-1 text-center text-xs outline-none focus:ring-1 focus:ring-primary" 
+                                                value={tempExScore} 
+                                                onChange={e => setTempExScore(parseFloat(e.target.value) || 0)} 
+                                                autoFocus
+                                                onKeyDown={e => {
+                                                  if (e.key === 'Enter') {
+                                                    setSubmissions(prev => prev.map(p => p.id === sub?.id ? { ...p, adjustedScore: tempExScore } : p));
+                                                    setEditingAdjustedScore(null);
+                                                  } else if (e.key === 'Escape') setEditingAdjustedScore(null);
+                                                }}
+                                              />
+                                              <button onClick={(eo) => {
+                                                  eo.stopPropagation();
+                                                  setSubmissions(prev => prev.map(p => p.id === sub?.id ? { ...p, adjustedScore: tempExScore } : p));
+                                                  setEditingAdjustedScore(null);
+                                              }} className="text-green-600 hover:text-green-700 p-0.5"><Check className="w-3 h-3" /></button>
+                                              <button onClick={(eo) => { eo.stopPropagation(); setEditingAdjustedScore(null); }} className="text-red-500 hover:text-red-600 p-0.5"><X className="w-3 h-3" /></button>
+                                            </div>
+                                          ) : (
+                                            <div className="flex items-center gap-2">
+                                              <span className="text-on-surface font-medium">{exScore !== null ? exScore.toFixed(1) : '--'}/{exMax}</span>
+                                              {sub && (
+                                                  <button onClick={(eo) => {
+                                                      eo.stopPropagation();
+                                                      setTempExScore(exScore || 0);
+                                                      setEditingAdjustedScore({ sId: s.id, eId: ex.id });
+                                                  }} className="opacity-0 group-hover/edit:opacity-100 text-primary hover:bg-primary-fixed rounded p-0.5"><Edit2 className="w-3 h-3" /></button>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+                                    </div>
+                                  );
+                               })}
                             </div>
                           </div>
-                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                            {exercises.map(ex => {
-                              const sub = validSubmissions.find(sub => sub.exerciseId === ex.id);
-                              if (!sub) return <div key={ex.id} className="bg-slate-50/50 p-3 rounded-xl border border-dashed border-slate-100 text-[10px] text-slate-400 flex justify-between"><span>{ex.title}</span> <span>N/A</span></div>;
-                              const exScore = (Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0);
-                              const exMax = ex.questions.reduce((a, q) => a + q.maxPoints, 0);
-                              return <div key={ex.id} className="bg-blue-50/50 p-3 rounded-xl border border-blue-100 text-[10px] text-blue-700 font-bold flex justify-between"><span>{ex.title}</span> <span>{exScore.toFixed(1)} / {exMax}</span></div>;
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {students.length === 0 && <div className="p-24 bg-white rounded-[3rem] text-center text-slate-400 italic">Aucun étudiant configuré.</div>}
-                 </div>
+                        );
+                      })}
+                      {students.length === 0 && <div className="col-span-full p-12 text-center text-on-surface-variant border-2 border-dashed border-outline-variant rounded-xl border-surface-container-high bg-surface-container-lowest flex items-center justify-center">Aucun candidat importé.</div>}
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
             {currentView === AppView.GRADING && (
-              <GradingSession exercises={exercises} students={students} submissions={submissions} setSubmissions={setSubmissions} projectName={projectName} />
+              <GradingSession exercises={exercises} students={students} submissions={submissions} setSubmissions={setSubmissions} projectName={projectName} initialStudentId={selectedStudentForGrading} />
+            )}
+
+            {isResettingProject && (
+              <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[60] p-4 animate-in fade-in duration-200">
+                <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-6 transform transition-all scale-100">
+                  <h3 className="text-xl font-bold text-slate-900">Nouvelle Session</h3>
+                  <p className="text-sm text-slate-500">
+                    Voulez-vous démarrer un nouveau projet de correction ? Toutes les données actuelles (sujets, étudiants, copies) seront effacées.
+                  </p>
+                  <div className="space-y-4">
+                    <Input 
+                      label="Nom du nouveau projet"
+                      autoFocus
+                      placeholder="Ex: Math Juin 2024" 
+                      value={newProjectName} 
+                      onChange={e => setNewProjectName(e.target.value)}
+                      onKeyDown={e => {
+                          if(e.key === 'Enter') handleConfirmReset();
+                          if(e.key === 'Escape') setIsResettingProject(false);
+                      }}
+                    />
+                  </div>
+                  <div className="flex gap-3 justify-end">
+                    <Button variant="ghost" onClick={() => setIsResettingProject(false)}>Annuler</Button>
+                    <Button variant="primary" disabled={!newProjectName.trim()} onClick={handleConfirmReset}>Démarrer</Button>
+                  </div>
+                </div>
+              </div>
             )}
           </div>
-      </main>
+        </main>
+      </div>
     </div>
   );
 };
 
 // --- Grading Session Subcomponent ---
 
-const GradingSession = ({ exercises, students, submissions, setSubmissions, projectName }: { exercises: Exercise[], students: Student[], submissions: Submission[], setSubmissions: React.Dispatch<any>, projectName: string }) => {
-  const [sId, setSId] = useState(students[0]?.id || '');
+const GradingSession = ({ exercises, students, submissions, setSubmissions, projectName, initialStudentId }: { exercises: Exercise[], students: Student[], submissions: Submission[], setSubmissions: React.Dispatch<any>, projectName: string, initialStudentId?: string | null }) => {
+  const [sId, setSId] = useState(initialStudentId || students[0]?.id || '');
   const [eId, setEId] = useState(exercises[0]?.id || '');
   const [isProcessing, setIsProcessing] = useState(false);
   const [activeImageIdx, setActiveImageIdx] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const selectedEx = useMemo(() => exercises.find(e => e.id === eId), [exercises, eId]);
-  const sub = useMemo(() => submissions.find(s => s.studentId === sId && s.exerciseId === eId), [submissions, sId, eId]);
+  // État pour la modification manuelle
+  const [editingResultId, setEditingResultId] = useState<string | null>(null);
+  const [tempScore, setTempScore] = useState<number>(0);
+  const [tempFeedback, setTempFeedback] = useState<string>('');
 
-  useEffect(() => { setActiveImageIdx(0); }, [sId, eId]);
+  const selectedEx = useMemo(() => exercises.find(e => e.id === eId), [exercises, eId]);
+
+  // Find existing or virtual submission (for shared images across exercises of same student)
+  const sub = useMemo(() => {
+    const existing = submissions.find(s => s.studentId === sId && s.exerciseId === eId);
+    if (existing) return existing;
+
+    const recent = [...submissions].reverse().find(s => s.studentId === sId && s.imageUrls && s.imageUrls.length > 0);
+    if (recent) {
+      return {
+        id: 'virtual',
+        studentId: sId,
+        exerciseId: eId,
+        imageUrls: [...recent.imageUrls],
+        rotations: [...(recent.rotations || [])],
+        results: {},
+        status: 'pending' as const
+      };
+    }
+
+    return undefined;
+  }, [submissions, sId, eId]);
+
+  useEffect(() => {
+    if (initialStudentId) {
+      setSId(initialStudentId);
+    }
+  }, [initialStudentId]);
+
+  useEffect(() => { setActiveImageIdx(0); setEditingResultId(null); }, [sId, eId]);
+
+  // Generic helper to update the submission (solidifying the virtual one if needed)
+  const updateSubmission = (updater: (urls: string[], rots: number[]) => { urls: string[], rots: number[] }) => {
+     setSubmissions((prev: Submission[]) => {
+        const existIdx = prev.findIndex(s => s.studentId === sId && s.exerciseId === eId);
+        const baseUrls = existIdx >= 0 ? prev[existIdx].imageUrls : sub?.imageUrls || [];
+        const baseRots = existIdx >= 0 ? prev[existIdx].rotations : sub?.rotations || [];
+        
+        const { urls: nextUrls, rots: nextRots } = updater(baseUrls, baseRots || Array(baseUrls.length).fill(0));
+        
+        if (existIdx >= 0) {
+           const c = [...prev];
+           c[existIdx] = { ...c[existIdx], imageUrls: nextUrls, rotations: nextRots, results: {}, status: 'pending' };
+           return c;
+        } else {
+           return [...prev, { id: generateId(), studentId: sId, exerciseId: eId, imageUrls: nextUrls, rotations: nextRots, results: {}, status: 'pending' }];
+        }
+     });
+  };
+
+  const removeAll = () => {
+    if (confirm("Confirmer la suppression de TOUTES les pages pour cet élève ?")) {
+      updateSubmission(() => ({ urls: [], rots: [] }));
+      setActiveImageIdx(0);
+    }
+  };
+
+  const removeOne = (idx: number) => {
+    updateSubmission((urls, rots) => {
+        const n = [...urls]; n.splice(idx, 1);
+        const r = [...rots]; r.splice(idx, 1);
+        return { urls: n, rots: r };
+    });
+    setActiveImageIdx(prev => { 
+        const currentCount = sub?.imageUrls?.length || 0; 
+        if (prev >= currentCount - 1) return Math.max(0, currentCount - 2); 
+        return prev; 
+    });
+  };
 
   const rotatePage = (idx: number, direction: 'left' | 'right') => {
+    updateSubmission((urls, rots) => {
+        const newRots = [...rots];
+        const cur = newRots[idx] || 0;
+        newRots[idx] = direction === 'right' ? (cur + 90) % 360 : (cur - 90 + 360) % 360;
+        return { urls: [...urls], rots: newRots };
+    });
+  };
+
+  const movePage = (idx: number, direction: 'prev' | 'next') => {
+    updateSubmission((urls, rots) => {
+        const nextUrls = [...urls];
+        const nextRots = [...rots];
+        const targetIdx = direction === 'prev' ? idx - 1 : idx + 1;
+        if (targetIdx >= 0 && targetIdx < nextUrls.length) {
+          [nextUrls[idx], nextUrls[targetIdx]] = [nextUrls[targetIdx], nextUrls[idx]];
+          [nextRots[idx], nextRots[targetIdx]] = [nextRots[targetIdx], nextRots[idx]];
+          if (activeImageIdx === idx) setActiveImageIdx(targetIdx);
+          else if (activeImageIdx === targetIdx) setActiveImageIdx(idx);
+        }
+        return { urls: nextUrls, rots: nextRots };
+    });
+  };
+
+  const handleUpdateResult = (qId: string) => {
     setSubmissions((prev: Submission[]) => prev.map(s => {
-      if (s.studentId === sId && s.exerciseId === eId) {
-        const rots = [...(s.rotations || Array(s.imageUrls.length).fill(0))];
-        const cur = rots[idx] || 0;
-        rots[idx] = direction === 'right' ? (cur + 90) % 360 : (cur - 90 + 360) % 360;
-        return { ...s, rotations: rots };
-      }
-      return s;
+        if (s.studentId === sId && s.exerciseId === eId) {
+          const updatedResults = { ...s.results };
+          if (updatedResults[qId]) {
+            updatedResults[qId] = { ...updatedResults[qId], score: tempScore, feedback: tempFeedback };
+          }
+          return { ...s, results: updatedResults };
+        }
+        return s;
     }));
+    setEditingResultId(null);
   };
 
   const exportStudentPDF = () => {
@@ -481,6 +1117,7 @@ const GradingSession = ({ exercises, students, submissions, setSubmissions, proj
     if (!student || !sub || !selectedEx) return;
     const doc = new jsPDF();
     const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
     const scoreTotal = (Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0);
     const maxTotal = selectedEx.questions.reduce((a, q) => a + q.maxPoints, 0);
 
@@ -501,85 +1138,297 @@ const GradingSession = ({ exercises, students, submissions, setSubmissions, proj
       alternateRowStyles: { fillColor: [245, 247, 250] },
       columnStyles: { 0: { cellWidth: 50 }, 1: { cellWidth: 50 }, 2: { cellWidth: 'auto' }, 3: { cellWidth: 20, halign: 'center' } }
     });
+
+    const pageCount = (doc as any).internal.getNumberOfPages();
+    const diagonalAngle = (Math.atan2(pageHeight, pageWidth) * 180) / Math.PI;
+    for (let i = 1; i <= pageCount; i++) {
+      doc.setPage(i); doc.saveGraphicsState();
+      doc.setFontSize(80); doc.setTextColor(200, 200, 200);
+      doc.text("Dr. C. Sedrati", pageWidth / 2, pageHeight / 2, { align: 'center', angle: -diagonalAngle });
+      doc.restoreGraphicsState();
+    }
     doc.save(`${student.name.replace(/\s+/g, '_')}_${selectedEx.title.replace(/\s+/g, '_')}.pdf`);
   };
 
   return (
-    <div className="flex flex-col lg:flex-row gap-6 h-[calc(100vh-140px)] animate-in fade-in">
-       <div className="w-full lg:w-80 bg-white rounded-[2.5rem] p-6 flex flex-col gap-6 shadow-sm border border-slate-200">
-          <div><label className="text-[10px] font-black uppercase text-slate-400 block mb-2 px-1">Candidat</label><select value={sId} onChange={e => setSId(e.target.value)} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold outline-none cursor-pointer hover:border-blue-300 transition-colors">{students.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></div>
-          <div><label className="text-[10px] font-black uppercase text-slate-400 block mb-2 px-1">Sujet</label><select value={eId} onChange={e => setEId(e.target.value)} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold outline-none cursor-pointer hover:border-blue-300 transition-colors">{exercises.map(e => <option key={e.id} value={e.id}>{e.title}</option>)}</select></div>
+    <div className="flex flex-col lg:flex-row gap-gutter h-full min-h-0 w-full pb-4">
+       {/* Left sidebar: Options & Pages */}
+       <div className="w-full lg:w-[340px] bg-surface-container-lowest border border-outline-variant rounded-xl p-5 flex flex-col gap-5 shrink-0 overflow-hidden min-h-0">
+          <div className="flex justify-between items-center shrink-0">
+             <label className="font-label-caps text-label-caps text-secondary uppercase">Configuration</label>
+          </div>
           
-          <Button variant="secondary" onClick={exportStudentPDF} disabled={!sub || sub.status !== 'graded'} className="w-full gap-2 text-indigo-600 border-indigo-100 hover:bg-indigo-50"><FileText className="w-4 h-4" /> Export PDF Individuel</Button>
-
-          <div className="flex-1 overflow-y-auto space-y-3">
-             <div className="flex justify-between items-center"><label className="text-[10px] font-black uppercase text-slate-400">Pages ({sub?.imageUrls?.length || 0})</label></div>
-             <div className="grid grid-cols-2 gap-2">
-                {sub?.imageUrls?.map((u, i) => (
-                  <div key={i} className={`relative aspect-[3/4] rounded-xl border-2 overflow-hidden cursor-pointer transition-all ${activeImageIdx === i ? 'border-blue-500 ring-4 ring-blue-50' : 'border-slate-100 hover:border-slate-300'}`} onClick={() => setActiveImageIdx(i)}>
-                    <img src={u} className="w-full h-full object-cover" style={{ transform: `rotate(${(sub.rotations || [])[i] || 0}deg)` }} />
-                  </div>
-                ))}
-                <button onClick={() => fileRef.current?.click()} className="aspect-[3/4] rounded-xl border-2 border-dashed border-slate-200 flex flex-col items-center justify-center text-slate-300 hover:bg-slate-50 transition-all"><Upload className="w-5 h-5" /></button>
+          <div className="shrink-0 space-y-4 border-b border-outline-variant pb-5">
+             <div className="space-y-1.5">
+                <label className="font-label-caps text-label-caps text-on-surface-variant uppercase ml-1">Candidat</label>
+                <div className="relative">
+                   <select value={sId} onChange={e => setSId(e.target.value)} className="w-full p-3 bg-surface-container-low border border-outline-variant rounded-lg text-sm font-title-sm text-on-surface outline-none cursor-pointer hover:border-primary focus:border-primary focus:ring-1 focus:ring-primary transition-colors appearance-none pr-10">
+                     {students.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                   </select>
+                   <span className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 text-on-surface-variant pointer-events-none">expand_more</span>
+                </div>
+             </div>
+             <div className="space-y-1.5">
+                <label className="font-label-caps text-label-caps text-on-surface-variant uppercase ml-1">Sujet</label>
+                <div className="relative">
+                   <select value={eId} onChange={e => setEId(e.target.value)} className="w-full p-3 bg-surface-container-low border border-outline-variant rounded-lg text-sm font-title-sm text-on-surface outline-none cursor-pointer hover:border-primary focus:border-primary focus:ring-1 focus:ring-primary transition-colors appearance-none pr-10">
+                     {exercises.map(e => <option key={e.id} value={e.id}>{e.title}</option>)}
+                   </select>
+                   <span className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 text-on-surface-variant pointer-events-none">expand_more</span>
+                </div>
              </div>
           </div>
-          <Button variant="gradient" className="w-full py-4 rounded-2xl shadow-xl font-black uppercase" isLoading={isProcessing} disabled={!sub?.imageUrls?.length} onClick={async () => {
-             setIsProcessing(true); try { 
-               const r = await gradeExercise(selectedEx!, sub!.imageUrls); 
-               setSubmissions((prev: Submission[]) => prev.map(s => (s.studentId === sId && s.exerciseId === eId) ? { ...s, results: r, status: 'graded' as const } : s)); 
-             } catch (err: any) { alert("Délai ou Quota API atteint."); } finally { setIsProcessing(false); }
-          }}><Sparkles className="w-4 h-4 mr-2" /> CORRIGER COPIE</Button>
+          
+          <button onClick={exportStudentPDF} disabled={!sub || sub.status !== 'graded'} className="w-full flex items-center justify-center gap-2 bg-secondary-container text-on-secondary-container py-2.5 rounded-lg border border-secondary/20 hover:brightness-95 transition-all font-title-sm text-sm shrink-0 disabled:opacity-50">
+             <span className="material-symbols-outlined text-[18px]">picture_as_pdf</span> 
+             Export PDF Individuel
+          </button>
+
+          <div className="flex-1 overflow-y-auto space-y-3 min-h-0 grading-scroll">
+             <div className="flex justify-between items-center sticky top-0 bg-surface-container-lowest z-10 py-1">
+                <label className="font-label-caps text-label-caps text-secondary uppercase">Pages ({sub?.imageUrls?.length || 0})</label>
+                {sub?.imageUrls?.length ? <button onClick={removeAll} className="font-label-caps text-[10px] text-error hover:underline uppercase">Vider tout</button> : null}
+             </div>
+             
+             <div className="grid grid-cols-2 gap-3">
+                {sub?.imageUrls?.map((u, i) => (
+                  <div key={i} className={`relative group aspect-[1/1.4] rounded-lg border-2 overflow-hidden cursor-pointer transition-all ${activeImageIdx === i ? 'border-primary ring-2 ring-primary/20' : 'border-outline-variant hover:border-outline'}`} onClick={() => setActiveImageIdx(i)}>
+                    <img src={u} className="w-full h-full object-cover bg-surface-container" style={{ transform: `rotate(${(sub.rotations || [])[i] || 0}deg)` }} />
+                    
+                    {/* Delete overlay button */}
+                    <button onClick={e => { e.stopPropagation(); removeOne(i); }} className="absolute py-0.5 px-1 top-1.5 right-1.5 bg-surface-container-highest/90 hover:bg-error hover:text-on-error hover:border-error rounded text-on-surface-variant border border-outline-variant shadow-sm opacity-0 group-hover:opacity-100 transition-all">
+                       <span className="material-symbols-outlined text-[14px]">close</span>
+                    </button>
+                    
+                    {/* Floating tools at bottom */}
+                    <div className="absolute bottom-1.5 left-1.5 right-1.5 flex justify-center gap-1 opacity-0 group-hover:opacity-100 transition-all">
+                       <button onClick={e => { e.stopPropagation(); rotatePage(i, 'left'); }} className="bg-surface-container-highest/90 hover:bg-surface border border-outline-variant p-1 rounded-md shadow-sm text-on-surface">
+                          <span className="material-symbols-outlined text-[14px]">rotate_left</span>
+                       </button>
+                       {i > 0 && <button onClick={e => { e.stopPropagation(); movePage(i, 'prev'); }} className="bg-surface-container-highest/90 hover:bg-surface border border-outline-variant p-1 rounded-md shadow-sm text-on-surface">
+                          <span className="material-symbols-outlined text-[14px]">chevron_left</span>
+                       </button>}
+                       {i < sub.imageUrls.length - 1 && <button onClick={e => { e.stopPropagation(); movePage(i, 'next'); }} className="bg-surface-container-highest/90 hover:bg-surface border border-outline-variant p-1 rounded-md shadow-sm text-on-surface">
+                          <span className="material-symbols-outlined text-[14px]">chevron_right</span>
+                       </button>}
+                    </div>
+                  </div>
+                ))}
+                
+                <button onClick={() => fileRef.current?.click()} className="aspect-[1/1.4] rounded-lg border-2 border-dashed border-outline-variant flex flex-col items-center justify-center text-on-surface-variant hover:border-primary hover:bg-primary/5 transition-colors group bg-surface-container-lowest">
+                   <span className="material-symbols-outlined text-[24px] mb-1 group-hover:text-primary transition-colors">add_photo_alternate</span>
+                   <span className="font-label-caps text-[10px] uppercase tracking-wider group-hover:text-primary transition-colors">Ajouter</span>
+                </button>
+             </div>
+          </div>
+          
+          <div className="space-y-3 shrink-0 pt-4 border-t border-outline-variant">
+            <button className="w-full flex items-center justify-center gap-2 py-3 rounded-lg border border-primary/30 text-primary font-title-sm text-sm hover:bg-primary/5 transition-colors disabled:opacity-50 shadow-sm" isLoading={isProcessing} disabled={!sub?.imageUrls?.length} onClick={async () => {
+               setIsProcessing(true);
+               try { 
+                 const r = await gradeExercise(selectedEx!, sub!.imageUrls); 
+                 setSubmissions((prev: Submission[]) => {
+                   const existIdx = prev.findIndex(s => s.studentId === sId && s.exerciseId === eId);
+                   if (existIdx >= 0) {
+                     const c = [...prev];
+                     c[existIdx] = { ...c[existIdx], results: r, status: 'graded' };
+                     return c;
+                   } else {
+                     return [...prev, { id: generateId(), studentId: sId, exerciseId: eId, imageUrls: sub!.imageUrls, rotations: sub!.rotations, results: r, status: 'graded' }];
+                   }
+                 });
+               } catch (err: any) { alert("Erreur réseau ou Quota API."); } finally { setIsProcessing(false); }
+            }}>
+               <span className="material-symbols-outlined text-[18px]">rule</span> 
+               Corriger ce sujet
+            </button>
+
+            <button className="w-full flex items-center justify-center gap-2 py-3.5 rounded-lg bg-primary text-on-primary font-title-sm text-sm hover:bg-primary-container hover:text-on-primary-container transition-colors disabled:opacity-50 shadow-sm disabled:cursor-not-allowed" isLoading={isProcessing} disabled={!sub?.imageUrls?.length} onClick={async () => {
+             setIsProcessing(true);
+             try { 
+               const imageUrls = sub!.imageUrls;
+               const rotations = sub!.rotations;
+               
+               // Grade all exercises defined for this project in parallel
+               const results = await Promise.all(
+                 exercises.map(ex => 
+                   gradeExercise(ex, imageUrls)
+                     .then(r => ({ exerciseId: ex.id, results: r }))
+                     .catch(err => {
+                       console.error(`Failed to grade exercise ${ex.id}:`, err);
+                       return { exerciseId: ex.id, results: null };
+                     })
+                 )
+               );
+
+               setSubmissions((prev: Submission[]) => {
+                 let next = [...prev];
+                 exercises.forEach(ex => {
+                   const rInfo = results.find(res => res.exerciseId === ex.id);
+                   if (!rInfo || !rInfo.results) return; // Skip if grading failed for this exercise
+                   
+                   const r = rInfo.results;
+                   const existIdx = next.findIndex(s => s.studentId === sId && s.exerciseId === ex.id);
+                   if (existIdx >= 0) {
+                     next[existIdx] = { ...next[existIdx], results: r, status: 'graded', imageUrls, rotations };
+                   } else {
+                     next.push({ id: generateId(), studentId: sId, exerciseId: ex.id, imageUrls, rotations, results: r, status: 'graded' });
+                   }
+                 });
+                 return next;
+               });
+             } catch (err: any) { alert("Erreur générale lors de la correction. Vérifiez votre Quota API ou connexion réseau."); } finally { setIsProcessing(false); }
+          }}>
+             <span className="material-symbols-outlined text-[18px]">magic_button</span> 
+             Corriger tout ({exercises.length})
+          </button>
+          </div>
           <input type="file" ref={fileRef} className="hidden" accept="image/*" multiple onChange={async e => {
              const files = e.target.files; if (!files) return;
-             const urls: string[] = [];
-             for (let i=0; i<files.length; i++) { const compressed = await compressImage(await new Promise<string>(r => { const f = new FileReader(); f.onloadend = () => r(f.result as string); f.readAsDataURL(files[i]); })); urls.push(compressed); }
-             setSubmissions((prev: Submission[]) => {
-                const idx = prev.findIndex(s => s.studentId === sId && s.exerciseId === eId);
-                if (idx >= 0) { const c = [...prev]; c[idx] = { ...c[idx], imageUrls: [...c[idx].imageUrls, ...urls], rotations: [...(c[idx].rotations || Array(c[idx].imageUrls.length).fill(0)), ...Array(urls.length).fill(0)], status: 'pending', results: {} }; return c; }
-                return [...prev, { id: crypto.randomUUID(), studentId: sId, exerciseId: eId, imageUrls: urls, rotations: Array(urls.length).fill(0), results: {}, status: 'pending' }];
+             const newUrls: string[] = [];
+             for (let i=0; i<files.length; i++) { const compressed = await compressImage(await new Promise<string>(r => { const f = new FileReader(); f.onloadend = () => r(f.result as string); f.readAsDataURL(files[i]); })); newUrls.push(compressed); }
+             updateSubmission((urls, rots) => {
+                 return {
+                     urls: [...urls, ...newUrls],
+                     rots: [...rots, ...Array(newUrls.length).fill(0)]
+                 };
              });
+             e.target.value = '';
           }} />
        </div>
 
-       <div className="flex-1 bg-slate-900 rounded-[2.5rem] border border-slate-300 flex flex-col lg:flex-row overflow-hidden shadow-2xl relative">
-          <div className="flex-1 relative flex items-center justify-center p-4">
+       {/* Right pane / main workspace */}
+       <div className="flex-1 bg-surface-container-lowest border border-outline-variant rounded-xl flex flex-col md:flex-row overflow-hidden shadow-sm relative min-h-0">
+          <div className="flex-1 relative flex items-center justify-center p-4 min-h-0 bg-surface-container bg-opacity-30">
              {sub?.imageUrls?.[activeImageIdx] ? ( 
-               <div className="relative w-full h-full flex items-center justify-center">
-                 <img src={sub.imageUrls[activeImageIdx]} className="max-h-full max-w-full object-contain rounded shadow-2xl border border-white/5 transition-transform" style={{ transform: `rotate(${(sub.rotations || [])[activeImageIdx] || 0}deg)` }} />
-                 <div className="absolute top-4 right-4 flex gap-2">
-                    <button onClick={() => rotatePage(activeImageIdx, 'left')} className="p-2 bg-white/10 hover:bg-white/20 text-white rounded-xl backdrop-blur-md transition-all"><RotateCcw className="w-5 h-5" /></button>
-                    <button onClick={() => rotatePage(activeImageIdx, 'right')} className="p-2 bg-white/10 hover:bg-white/20 text-white rounded-xl backdrop-blur-md transition-all"><RotateCw className="w-5 h-5" /></button>
+               <div className="relative w-full h-full flex items-center justify-center p-4">
+                 <img src={sub.imageUrls[activeImageIdx]} className="max-h-full max-w-full object-contain rounded-lg shadow border border-outline-variant transition-transform bg-white" style={{ transform: `rotate(${(sub.rotations || [])[activeImageIdx] || 0}deg)` }} />
+                 {/* Top action bar over image */}
+                 <div className="absolute top-6 right-6 flex gap-2">
+                    <button onClick={() => rotatePage(activeImageIdx, 'left')} className="p-2.5 bg-surface-container-highest/80 hover:bg-surface-container-highest text-on-surface rounded-full backdrop-blur transition-all shadow border border-outline-variant"><span className="material-symbols-outlined text-[20px] block">rotate_left</span></button>
+                    <button onClick={() => rotatePage(activeImageIdx, 'right')} className="p-2.5 bg-surface-container-highest/80 hover:bg-surface-container-highest text-on-surface rounded-full backdrop-blur transition-all shadow border border-outline-variant"><span className="material-symbols-outlined text-[20px] block">rotate_right</span></button>
                  </div>
                </div>
              ) : (
-               <div className="text-slate-600 flex flex-col items-center gap-3 opacity-20"><ImageIcon className="w-16 h-16" /><p className="text-xs font-black uppercase">Aucune page</p></div>
+               <div className="text-secondary flex flex-col items-center gap-3 opacity-40">
+                  <span className="material-symbols-outlined text-6xl">photo_library</span>
+                  <p className="font-label-caps text-xs uppercase tracking-widest">Aucune page</p>
+               </div>
              )}
-             {isProcessing && <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-md flex flex-col items-center justify-center text-white z-10"><Brain className="w-14 h-14 mb-4 animate-pulse text-blue-400" /><p className="font-black uppercase text-xs tracking-widest">Correction intelligente...</p></div>}
+             
+             {isProcessing && (
+               <div className="absolute inset-0 bg-surface-container/60 backdrop-blur-[2px] flex flex-col items-center justify-center text-on-surface z-10 animate-in fade-in">
+                 <div className="flex flex-col items-center bg-surface-container-lowest p-8 rounded-2xl border border-outline-variant shadow-lg">
+                   <span className="material-symbols-outlined animate-spin text-[3rem] text-primary mb-4">progress_activity</span>
+                   <p className="font-title-sm uppercase text-sm tracking-widest text-primary">Correction intelligente...</p>
+                 </div>
+               </div>
+             )}
           </div>
-          <div className="w-full lg:w-96 bg-white border-l border-slate-200 p-8 overflow-y-auto">
-             <div className="flex justify-between items-center mb-8 border-b pb-4"><h4 className="text-[10px] font-black uppercase text-slate-400 tracking-widest flex items-center gap-2">Résultats {sub?.status === 'graded' && <CheckCircle className="w-4 h-4 text-green-500" />}</h4></div>
+
+          <div className="w-full md:w-[350px] lg:w-[400px] bg-surface-container-lowest border-t md:border-t-0 md:border-l border-outline-variant p-6 overflow-y-auto grading-scroll shrink-0 flex flex-col h-[50vh] md:h-auto">
+             <div className="flex justify-between items-center mb-6 border-b border-outline-variant pb-4 sticky top-0 bg-surface-container-lowest z-10">
+                <h4 className="font-label-caps text-xs font-bold uppercase text-secondary tracking-widest flex items-center gap-2">
+                   Résultats 
+                   {sub?.status === 'graded' && <span className="material-symbols-outlined text-green-600 text-[18px]">check_circle</span>}
+                </h4>
+             </div>
+             
              {sub?.status === 'graded' ? (
-                <div className="space-y-6">
-                   <div className="p-6 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-3xl text-white shadow-xl">
-                     <p className="text-[10px] font-black uppercase opacity-60">Note Exercice</p>
-                     <div className="flex items-baseline gap-1 mt-1"><span className="text-4xl font-black">{(Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0).toFixed(1)}</span><span className="text-sm opacity-60">/ {selectedEx?.questions.reduce((a, q) => a + q.maxPoints, 0)}</span></div>
+                <div className="space-y-6 animate-in slide-in-from-right-4 pb-12">
+                   {/* Score Box */}
+                   <div className="p-6 bg-primary-container rounded-2xl text-on-primary-container shadow-sm border border-primary/20 relative overflow-hidden">
+                     <div className="absolute top-0 right-0 w-32 h-32 bg-primary/10 rounded-bl-full"></div>
+                     <p className="font-label-caps text-xs font-bold uppercase opacity-80 mb-1">Note globale</p>
+                     <div className="flex items-baseline gap-1 mt-1">
+                        <span className="font-display-lg text-4xl font-extrabold text-primary">{(Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0).toFixed(1)}</span>
+                        <span className="font-body-md text-sm opacity-60">/ {selectedEx?.questions.reduce((a, q) => a + q.maxPoints, 0)}</span>
+                     </div>
                    </div>
-                   <div className="space-y-4">
+                   
+                   {/* Questions Results List */}
+                   <div className="space-y-3">
                       {selectedEx?.questions.map(q => {
                          const res = sub.results[q.id] as GradingResult | undefined;
+                         const isEditing = editingResultId === q.id;
+
                          return res ? (
-                           <div key={q.id} className="bg-slate-50 p-4 rounded-2xl border border-slate-100 shadow-sm hover:bg-white transition-all cursor-pointer" onClick={() => { if(typeof res.pageIndex === 'number') setActiveImageIdx(res.pageIndex); }}>
-                              <div className="flex justify-between items-start mb-2"><span className="text-[9px] font-black text-slate-400 uppercase">Q {q.number}</span><span className={`text-[9px] font-black px-2 py-1 rounded-lg ${res.score >= q.maxPoints * 0.5 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{res.score.toFixed(1)} / {q.maxPoints}</span></div>
-                              <p className="text-[11px] font-bold text-slate-700 mb-2">{q.text}</p>
-                              {res.transcription && <div className="bg-white p-3 rounded-xl border border-slate-200 mb-2 italic text-[10px] text-slate-500">"{res.transcription}"</div>}
-                              <p className="text-[10px] text-slate-500 leading-relaxed bg-blue-50/50 p-2.5 rounded-lg border border-blue-50">{res.feedback}</p>
-                              {typeof res.pageIndex === 'number' && sub.imageUrls.length > 1 && <div className="mt-2 text-[8px] font-black text-blue-400 uppercase">Page {res.pageIndex + 1}</div>}
+                           <div 
+                              key={q.id} 
+                              className={`bg-surface-container-lowest p-4 rounded-xl border transition-colors ${isEditing ? 'border-primary ring-1 ring-primary shadow-sm' : 'border-outline-variant hover:border-outline cursor-pointer'}`}
+                              onClick={() => { 
+                                if(!isEditing && typeof res.pageIndex === 'number' && sub.imageUrls[res.pageIndex]) {
+                                  setActiveImageIdx(res.pageIndex);
+                                }
+                              }}
+                           >
+                              <div className="flex justify-between items-start mb-3">
+                                <button 
+                                  className="font-title-sm text-sm text-primary flex items-center gap-1 hover:underline"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if(typeof res.pageIndex === 'number' && sub.imageUrls[res.pageIndex]) setActiveImageIdx(res.pageIndex);
+                                  }}
+                                >
+                                  Q {q.number} {typeof res.pageIndex === 'number' && sub.imageUrls.length > 1 && <span className="font-body-md text-[11px] text-on-surface-variant ml-1 bg-surface-variant px-1.5 py-0.5 rounded">Pg {res.pageIndex + 1}</span>}
+                                </button>
+                                
+                                {isEditing ? (
+                                  <div className="flex items-center gap-2">
+                                    <input type="number" step="0.25" className="w-14 bg-surface-container border border-outline-variant rounded p-1 text-sm font-title-sm text-center text-primary outline-none focus:border-primary focus:ring-1 focus:ring-primary" value={tempScore} onChange={e => setTempScore(parseFloat(e.target.value) || 0)} />
+                                    <span className="text-xs font-title-sm text-secondary">/ {q.maxPoints}</span>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-2">
+                                    <button onClick={(e) => { e.stopPropagation(); setEditingResultId(q.id); setTempScore(res.score); setTempFeedback(res.feedback); }} className="p-1.5 bg-surface-container rounded-md border border-outline-variant text-secondary hover:text-primary hover:border-primary transition-colors shadow-sm">
+                                      <span className="material-symbols-outlined text-[14px] block">edit_note</span>
+                                    </button>
+                                    <span className={`text-xs font-title-sm px-2 py-1 rounded-md border ${res.score >= q.maxPoints * 0.5 ? 'bg-secondary-container text-on-secondary-container border-secondary/20' : 'bg-error-container text-on-error-container border-error/20'}`}>
+                                      {res.score.toFixed(1)} / {q.maxPoints}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                              
+                              <p className="font-body-md text-xs text-on-surface mb-2">{q.text}</p>
+                              
+                              {res.transcription && !isEditing && (
+                                <div className="bg-surface-container-low p-2.5 rounded-lg border border-outline-variant mb-2 font-code-grading text-[11px] text-on-surface flex gap-2">
+                                  <span className="material-symbols-outlined text-[14px] text-secondary shrink-0 pt-0.5">format_quote</span>
+                                  <span>{res.transcription}</span>
+                                </div>
+                              )}
+                              
+                              {isEditing ? (
+                                <div className="space-y-3 mt-4 pt-4 border-t border-outline-variant">
+                                  <label className="font-label-caps text-xs text-on-surface-variant mb-1 block uppercase">Ajustement & Feedback</label>
+                                  <textarea className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg p-3 text-sm font-body-md text-on-surface outline-none focus:border-primary focus:ring-1 focus:ring-primary min-h-[80px] resize-none" value={tempFeedback} onChange={e => setTempFeedback(e.target.value)} placeholder="Votre commentaire..." />
+                                  <div className="flex justify-end gap-2">
+                                    <button onClick={(e) => { e.stopPropagation(); setEditingResultId(null); }} className="px-3 py-1.5 border border-outline-variant text-on-surface text-xs font-title-sm rounded-lg hover:bg-surface-container transition-colors">Annuler</button>
+                                    <button onClick={(e) => { e.stopPropagation(); handleUpdateResult(q.id); }} className="px-3 py-1.5 bg-primary text-on-primary text-xs font-title-sm rounded-lg hover:bg-primary-container hover:text-on-primary-container transition-colors shadow-sm">Valider</button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="bg-primary/5 p-3 rounded-lg border border-primary/10 mt-2 flex items-start gap-2">
+                                     <span className="material-symbols-outlined text-[16px] text-primary shrink-0 top-0.5 relative">psychology</span>
+                                     <p className="font-body-md text-[11px] text-on-surface-variant leading-relaxed">{res.feedback}</p>
+                                  </div>
+                                </>
+                              )}
                            </div>
                          ) : null;
                       })}
                    </div>
                 </div>
-             ) : <div className="text-center py-24 text-slate-200"><FileText className="w-12 h-12 mx-auto mb-4 opacity-20" /><p className="text-[10px] font-black uppercase tracking-[0.2em]">Charger une copie</p></div>}
+             ) : (
+               <div className="text-center py-24 text-secondary flex flex-col items-center">
+                 <div className="w-16 h-16 rounded-full bg-surface-container flex items-center justify-center mb-4">
+                   <span className="material-symbols-outlined text-3xl text-secondary">fact_check</span>
+                 </div>
+                 <p className="font-label-caps text-xs uppercase tracking-widest text-on-surface-variant">Sélectionnez une copie et corrigez</p>
+               </div>
+             )}
           </div>
        </div>
     </div>
