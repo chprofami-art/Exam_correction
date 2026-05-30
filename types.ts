@@ -28,6 +28,7 @@ export interface Exercise {
   title: string;
   createdAt: Date;
   questions: Question[];
+  generalCriteria?: string;
 }
 
 export interface Student {

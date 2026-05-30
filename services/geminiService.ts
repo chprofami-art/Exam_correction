@@ -157,6 +157,133 @@ export const parseExamContent = async (
   }); 
 };
 
+export const parseFullExamDocument = async (
+  inlineData: { mimeType: string; data: string } | null,
+  rawText: string | null
+) => {
+  return callWithRetry("Parse Full Exam", async () => {
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const systemInstruction = `Analyse et structure en JSON cet examen. Identifie s'il y a plusieurs exercices. Extrais chaque exercice avec son titre, ses critères généraux de correction (s'ils existent), et ses questions.
+Pour chaque question, détermine si c'est un "QCM" (Multiple Choice) ou une question "TEXT" (Ouverte).
+Déduis également le pointage (maxPoints) si présent ou utilise 1 par défaut.
+Déduis les critères de correction spécifiques si présents, ou le corrigé.
+Conserve la numérotation originale des questions.`;
+
+    const parts: any[] = [];
+    if (inlineData) {
+      parts.push({ inlineData });
+    }
+    if (rawText) {
+      parts.push({ text: rawText });
+    }
+
+    const response = await ai.models.generateContent({
+      model: getModelToUse(PRO_MODEL), // the complex layout extraction needs the Pro model usually
+      contents: { parts },
+      config: {
+        systemInstruction: systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              generalCriteria: { type: Type.STRING },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        number: { type: Type.STRING },
+                        text: { type: Type.STRING },
+                        type: { type: Type.STRING, enum: ["QCM", "TEXT"] },
+                        maxPoints: { type: Type.NUMBER },
+                        options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        correctAnswer: { type: Type.STRING },
+                        criteria: { 
+                            type: Type.ARRAY, 
+                            items: { 
+                                type: Type.OBJECT, 
+                                properties: { text: { type: Type.STRING }, points: { type: Type.NUMBER } } 
+                            } 
+                        }
+                    },
+                    required: ["number", "text", "type", "maxPoints"]
+                }
+              }
+            },
+            required: ["title", "questions"]
+          }
+        }
+      }
+    });
+
+    const parsedData = JSON.parse(response.text || "[]");
+    return parsedData;
+  });
+};
+
+export const extractSolutionsFromDocument = async (
+  inlineData: { mimeType: string; data: string } | null,
+  rawText: string | null,
+  currentQuestions: Question[]
+) => {
+  return callWithRetry("Extract Solutions", async () => {
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const systemInstruction = `Voici un document de corrigé. Tu dois extraire les critères généraux de l'exercice (s'il y en a) et associer les réponses et les critères de correction contenus dans ce fichier aux questions existantes fournies au format JSON.
+Pour chaque question existante (identifiée par son id), renvoie la réponse correcte (correctAnswer) et extrais les critères de correction (criteria) si disponibles dans le corrigé pour cette question spécifique (même s'il s'agit d'un QCM). S'il y a des points associés aux critères, récupère-les, sinon mets par défaut.`;
+
+    const parts: any[] = [];
+    if (inlineData) {
+      parts.push({ inlineData });
+    }
+    if (rawText) {
+      parts.push({ text: rawText });
+    }
+    parts.push({ 
+      text: "Questions existantes:\n" + JSON.stringify(currentQuestions.map(q => ({ id: q.id, number: q.number, text: q.text, type: q.type })))
+    });
+
+    const response = await ai.models.generateContent({
+      model: getModelToUse(PRO_MODEL),
+      contents: { parts },
+      config: {
+        systemInstruction: systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+             generalCriteria: { type: Type.STRING },
+             questionsSolutions: {
+               type: Type.ARRAY,
+               items: {
+                 type: Type.OBJECT,
+                 properties: {
+                   id: { type: Type.STRING },
+                   correctAnswer: { type: Type.STRING },
+                   criteria: { 
+                       type: Type.ARRAY, 
+                       items: { 
+                           type: Type.OBJECT, 
+                           properties: { text: { type: Type.STRING }, points: { type: Type.NUMBER } } 
+                       } 
+                   }
+                 },
+                 required: ["id", "correctAnswer"]
+               }
+             }
+          },
+          required: ["questionsSolutions"]
+        }
+      }
+    });
+
+    const parsedData = JSON.parse(response.text || "{}");
+    return parsedData;
+  });
+};
+
 export const solveQuestion = async (question: Question): Promise<string> => {
   return callWithRetry("Solve Question", async () => {
     const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
@@ -179,6 +306,9 @@ export const gradeExercise = async (
   return callWithRetry("Grade Exercise", async () => {
     const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
     let examContext = `Correction de : "${exercise.title}"\n`;
+    if (exercise.generalCriteria) {
+      examContext += `CRITÈRES GÉNÉRAUX DE L'EXERCICE (à appliquer globalement) : ${exercise.generalCriteria}\n\n`;
+    }
     exercise.questions.forEach(q => {
       let critStr = "";
       if (q.criteria && q.criteria.length > 0) {

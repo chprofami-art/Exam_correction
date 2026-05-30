@@ -15,7 +15,9 @@ import * as xlsx from 'xlsx';
 import { Button } from './components/Button';
 import { Input } from './components/Input';
 import { AppView, Question, QuestionType, Student, Submission, Exercise, GradingResult } from './types';
-import { gradeExercise, parseExamContent, solveQuestion, refineCorrectAnswer, getIsFreeModelActive } from './services/geminiService';
+import { gradeExercise, parseExamContent, parseFullExamDocument, extractSolutionsFromDocument, solveQuestion, refineCorrectAnswer, getIsFreeModelActive } from './services/geminiService';
+import { getImagesFromPdf } from './services/pdfService';
+import * as mammoth from 'mammoth';
 
 // --- Gestion IndexedDB pour les gros volumes (100 Mo) ---
 
@@ -150,10 +152,148 @@ const App: React.FC = () => {
   const [editorMode, setEditorMode] = useState<'list' | 'create'>('list');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [exerciseTitle, setExerciseTitle] = useState('');
+  const [exerciseGeneralCriteria, setExerciseGeneralCriteria] = useState('');
   const [stagedQuestions, setStagedQuestions] = useState<Question[]>([]);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [bulkText, setBulkText] = useState('');
   const [isParsing, setIsParsing] = useState(false);
   const [selectedExtractionType, setSelectedExtractionType] = useState<QuestionType>(QuestionType.MULTIPLE_CHOICE);
+  const examFileInputRef = useRef<HTMLInputElement>(null);
+  const [isImportingExamFile, setIsImportingExamFile] = useState(false);
+  const solutionFileInputRef = useRef<HTMLInputElement>(null);
+  const [isImportingSolutionFile, setIsImportingSolutionFile] = useState(false);
+
+  const handleSolutionFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file || stagedQuestions.length === 0) {
+       if (stagedQuestions.length === 0) alert("Veuillez d'abord ajouter ou importer des questions.");
+       return;
+    }
+
+    event.target.value = '';
+    setIsImportingSolutionFile(true);
+
+    try {
+      const isWord = file.name.endsWith('.docx');
+      let extractedText: string | null = null;
+      let inlineData: { mimeType: string, data: string } | null = null;
+
+      if (isWord) {
+         const buffer = await file.arrayBuffer();
+         const res = await mammoth.extractRawText({ arrayBuffer: buffer });
+         extractedText = res.value;
+      } else if (file.type.startsWith('image/') || file.type === 'application/pdf') {
+         const reader = new FileReader();
+         const base64Promise = new Promise<string>((resolve) => {
+             reader.onloadend = () => resolve(reader.result as string);
+         });
+         reader.readAsDataURL(file);
+         const base64string = await base64Promise;
+         const split = base64string.split(',');
+         inlineData = { mimeType: file.type, data: split[1] };
+      } else {
+         extractedText = await file.text();
+      }
+
+      const results = await extractSolutionsFromDocument(inlineData, extractedText, stagedQuestions);
+      
+      if (results && results.questionsSolutions && results.questionsSolutions.length > 0) {
+         if (results.generalCriteria) {
+           setExerciseGeneralCriteria(prev => {
+             const newCrit = prev ? prev + '\n\n' + results.generalCriteria : results.generalCriteria;
+             return newCrit;
+           });
+         }
+         const updatedQuestions = stagedQuestions.map(q => {
+            const foundResult = results.questionsSolutions.find((r: any) => r.id === q.id);
+            if (foundResult) {
+                return {
+                    ...q,
+                    correctAnswer: foundResult.correctAnswer || q.correctAnswer,
+                    criteria: foundResult.criteria?.map((c: any) => ({ id: generateId(), text: c.text, points: c.points })) || q.criteria
+                };
+            }
+            return q;
+         });
+         setStagedQuestions(updatedQuestions);
+         alert("Le corrigé a été importé et appliqué avec succès.");
+      } else {
+         alert("Aucune correspondance trouvée avec les questions existantes.");
+      }
+    } catch (e) {
+      console.error(e);
+      alert("Erreur lors de l'importation du corrigé.");
+    } finally {
+      setIsImportingSolutionFile(false);
+    }
+  };
+
+  const handleExamFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    event.target.value = '';
+    setIsImportingExamFile(true);
+    
+    try {
+      const isWord = file.name.endsWith('.docx');
+      let extractedText: string | null = null;
+      let inlineData: { mimeType: string, data: string } | null = null;
+
+      if (isWord) {
+         const buffer = await file.arrayBuffer();
+         const res = await mammoth.extractRawText({ arrayBuffer: buffer });
+         extractedText = res.value;
+      } else if (file.type.startsWith('image/') || file.type === 'application/pdf') {
+         const reader = new FileReader();
+         const base64Promise = new Promise<string>((resolve) => {
+             reader.onloadend = () => resolve(reader.result as string);
+         });
+         reader.readAsDataURL(file);
+         const base64string = await base64Promise;
+         const split = base64string.split(',');
+         inlineData = { mimeType: file.type, data: split[1] };
+      } else {
+         extractedText = await file.text();
+      }
+
+      const results = await parseFullExamDocument(inlineData, extractedText);
+      
+      if (results && results.length > 0) {
+         const newExercises = results.map((res: any) => ({
+            id: generateId(),
+            title: res.title || "Examen Importé",
+            createdAt: new Date(),
+            generalCriteria: res.generalCriteria || "",
+            questions: res.questions.map((q: any) => ({
+               id: generateId(),
+               number: q.number || "1",
+               text: q.text || "",
+               type: q.type === 'QCM' ? QuestionType.MULTIPLE_CHOICE : QuestionType.TEXT,
+               maxPoints: q.maxPoints || 1,
+               options: q.options || [],
+               correctAnswer: q.correctAnswer || '',
+               criteria: q.criteria?.map((c: any) => ({ id: generateId(), text: c.text, points: c.points })) || []
+            }))
+         }));
+
+         setExercises(prev => [...prev, ...newExercises]);
+         setEditingId(newExercises[0].id);
+         setExerciseTitle(newExercises[0].title);
+         setExerciseGeneralCriteria(newExercises[0].generalCriteria || "");
+         setStagedQuestions(newExercises[0].questions);
+         setEditorMode('create');
+      } else {
+         alert("Aucun exercice détecté dans le fichier.");
+      }
+
+    } catch (e) {
+      console.error(e);
+      alert("Erreur lors de l'importation de l'examen.");
+    } finally {
+      setIsImportingExamFile(false);
+    }
+  };
 
   // Etats pour ajout d'étudiant
   const [isAddingStudent, setIsAddingStudent] = useState(false);
@@ -328,6 +468,7 @@ const App: React.FC = () => {
   const handleEditExercise = (ex: Exercise) => {
     setEditingId(ex.id);
     setExerciseTitle(ex.title);
+    setExerciseGeneralCriteria(ex.generalCriteria || '');
     setStagedQuestions(JSON.parse(JSON.stringify(ex.questions)));
     setEditorMode('create');
     setCurrentView(AppView.EXAM_EDITOR);
@@ -567,7 +708,7 @@ const App: React.FC = () => {
                   <div className="w-full lg:w-[320px] bg-surface-container-lowest border border-outline-variant rounded-xl flex flex-col shrink-0 overflow-hidden">
                     <div className="p-4 border-b border-outline-variant flex items-center justify-between shrink-0 bg-surface-container-lowest sticky top-0 z-10">
                       <h2 className="font-title-sm text-title-sm text-on-surface">Bibliothèque</h2>
-                      <button onClick={() => { setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); setEditorMode('create'); }} className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:bg-primary-container hover:text-on-primary-container transition-colors shadow-sm" title="Créer un nouveau sujet">
+                      <button onClick={() => { setEditingId(null); setExerciseTitle(''); setExerciseGeneralCriteria(''); setStagedQuestions([]); setEditorMode('create'); }} className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:bg-primary-container hover:text-on-primary-container transition-colors shadow-sm" title="Créer un nouveau sujet">
                         <span className="material-symbols-outlined text-[18px]">add</span>
                       </button>
                     </div>
@@ -583,7 +724,7 @@ const App: React.FC = () => {
                               <p className="font-body-md text-[11px] text-on-surface-variant">{ex.questions.length} questions</p>
                             </div>
                           </div>
-                          <button onClick={(e) => { e.stopPropagation(); setExercises(exercises.filter(x => x.id !== ex.id)); if(editingId === ex.id) { setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); } }} className="text-secondary hover:text-error opacity-0 group-hover:opacity-100 transition-opacity p-1">
+                          <button onClick={(e) => { e.stopPropagation(); setExercises(exercises.filter(x => x.id !== ex.id)); if(editingId === ex.id) { setEditingId(null); setExerciseTitle(''); setExerciseGeneralCriteria(''); setStagedQuestions([]); } }} className="text-secondary hover:text-error opacity-0 group-hover:opacity-100 transition-opacity p-1">
                             <span className="material-symbols-outlined text-[16px]">delete</span>
                           </button>
                         </div>
@@ -600,12 +741,34 @@ const App: React.FC = () => {
                          <input type="text" placeholder="Titre de l'examen..." className="w-full font-headline-md text-headline-md text-on-surface bg-transparent outline-none border-none placeholder:text-outline" value={exerciseTitle} onChange={e => setExerciseTitle(e.target.value)} />
                       </div>
                       <div className="flex items-center gap-3 shrink-0">
-                         <button onClick={() => { setEditingId(null); setExerciseTitle(''); setStagedQuestions([]); setEditorMode('list'); }} className="px-4 py-2 border border-outline-variant text-on-surface text-sm font-title-sm hover:bg-surface-container transition-colors rounded-lg">Fermer</button>
+                         {editingId && (
+                            <>
+                               {!showDeleteConfirm ? (
+                                  <button onClick={() => setShowDeleteConfirm(true)} className="px-4 py-2 border border-error text-error text-sm font-title-sm hover:bg-error/10 transition-colors rounded-lg flex items-center gap-2">
+                                     <span className="material-symbols-outlined text-[18px]">delete</span>
+                                     Supprimer
+                                  </button>
+                               ) : (
+                                  <div className="flex items-center gap-3 bg-error/10 px-3 py-1.5 rounded-lg border border-error/30 animate-in fade-in slide-in-from-right-4 duration-200">
+                                     <span className="text-xs font-title-sm text-error select-none">Supprimer définitivement ?</span>
+                                     <div className="flex items-center gap-2">
+                                        <button onClick={() => { 
+                                            setExercises(exercises.filter(ex => ex.id !== editingId));
+                                            setEditingId(null); setExerciseTitle(''); setExerciseGeneralCriteria(''); setStagedQuestions([]); setEditorMode('list');
+                                            setShowDeleteConfirm(false);
+                                         }} className="px-3 py-1 bg-error text-on-error rounded hover:bg-error/90 text-xs font-title-sm shadow-sm transition-colors">Oui</button>
+                                        <button onClick={() => setShowDeleteConfirm(false)} className="px-3 py-1 bg-surface-container-highest border border-outline-variant text-on-surface rounded hover:brightness-95 text-xs font-title-sm shadow-sm transition-all">Non</button>
+                                     </div>
+                                  </div>
+                               )}
+                            </>
+                         )}
+                         <button onClick={() => { setEditingId(null); setExerciseTitle(''); setExerciseGeneralCriteria(''); setStagedQuestions([]); setEditorMode('list'); setShowDeleteConfirm(false); }} className="px-4 py-2 border border-outline-variant text-on-surface text-sm font-title-sm hover:bg-surface-container transition-colors rounded-lg">Fermer</button>
                          <button onClick={() => {
                             if (!exerciseTitle.trim()) return alert("Titre requis.");
-                            if (editingId) { setExercises(exercises.map(ex => ex.id === editingId ? { ...ex, title: exerciseTitle, questions: [...stagedQuestions] } : ex)); } 
-                            else { setExercises([...exercises, { id: generateId(), title: exerciseTitle, createdAt: new Date(), questions: [...stagedQuestions] }]); }
-                            setEditingId(null); setExerciseTitle(''); setStagedQuestions([]);
+                            if (editingId) { setExercises(exercises.map(ex => ex.id === editingId ? { ...ex, title: exerciseTitle, generalCriteria: exerciseGeneralCriteria, questions: [...stagedQuestions] } : ex)); } 
+                            else { setExercises([...exercises, { id: generateId(), title: exerciseTitle, generalCriteria: exerciseGeneralCriteria, createdAt: new Date(), questions: [...stagedQuestions] }]); }
+                            setEditingId(null); setExerciseTitle(''); setExerciseGeneralCriteria(''); setStagedQuestions([]); setShowDeleteConfirm(false);
                          }} className="px-4 py-2 bg-primary text-on-primary font-title-sm text-sm hover:bg-primary-container hover:text-on-primary-container transition-colors rounded-lg flex items-center gap-2 shadow-sm">
                             <span className="material-symbols-outlined text-[18px]">save</span>
                             Enregistrer
@@ -616,21 +779,61 @@ const App: React.FC = () => {
                     <div className="flex-1 overflow-y-auto p-4 md:p-8 grading-scroll max-w-5xl mx-auto w-full">
                       <div className="space-y-gutter">
                          
+                         {/* Critères Généraux Section */}
+                         <div className="bg-surface-container border border-outline-variant rounded-xl p-6 shadow-sm mb-6">
+                             <div className="flex items-center gap-2 mb-3">
+                               <span className="material-symbols-outlined text-secondary text-[20px]">rule_settings</span>
+                               <h3 className="font-title-sm text-sm text-on-surface">Critères Généraux de l'Exercice</h3>
+                             </div>
+                             <div className="text-xs text-on-surface-variant font-body-md mb-3">
+                               Ces critères seront appliqués globalement à toutes les questions lors de la correction par l'IA (ex: "Sanctionner de 0.5 points chaque faute d'orthographe").
+                             </div>
+                             <textarea 
+                               className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg p-3 text-sm outline-none focus:border-primary resize-vertical min-h-[80px] font-body-md text-on-surface" 
+                               placeholder="Saisissez les critères globaux de correction..." 
+                               value={exerciseGeneralCriteria} 
+                               onChange={e => setExerciseGeneralCriteria(e.target.value)} 
+                             />
+                         </div>
+
                          {/* Extraction GenAI Section */}
                          <div className="bg-surface-container border border-outline-variant rounded-xl p-6 shadow-sm overflow-hidden relative">
                              <div className="absolute top-0 right-0 w-32 h-32 bg-primary/5 rounded-bl-full pointer-events-none"></div>
-                             <div className="flex items-center gap-2 mb-4 text-primary font-title-sm text-sm">
-                                <span className="material-symbols-outlined">auto_awesome</span> Extraction par IA
+                             
+                             <div className="flex items-center justify-between mb-4 relative z-10">
+                               <div className="flex items-center gap-2 text-primary font-title-sm text-sm">
+                                  <span className="material-symbols-outlined">auto_awesome</span> Extraction par IA
+                               </div>
+                               <div className="flex gap-2">
+                                  <div>
+                                    <input type="file" ref={solutionFileInputRef} className="hidden" accept=".pdf,.doc,.docx,.tex,.txt,image/*" onChange={handleSolutionFileUpload} />
+                                    <button disabled={isImportingSolutionFile} onClick={() => solutionFileInputRef.current?.click()} className="px-4 py-1.5 bg-tertiary-container border border-outline-variant text-on-tertiary-container text-xs font-title-sm rounded-lg hover:brightness-95 transition-all shadow-sm flex items-center gap-2 disabled:opacity-50">
+                                       {isImportingSolutionFile ? <span className="material-symbols-outlined text-[16px] animate-spin">refresh</span> : <span className="material-symbols-outlined text-[16px]">task</span>}
+                                       {isImportingSolutionFile ? 'Analyse...' : 'Importer Corrigé'}
+                                    </button>
+                                  </div>
+                                  <div>
+                                    <input type="file" ref={examFileInputRef} className="hidden" accept=".pdf,.doc,.docx,.tex,.txt,image/*" onChange={handleExamFileUpload} />
+                                    <button disabled={isImportingExamFile} onClick={() => examFileInputRef.current?.click()} className="px-4 py-1.5 bg-surface-container-lowest border border-outline-variant text-on-surface text-xs font-title-sm rounded-lg hover:bg-surface-container transition-colors shadow-sm flex items-center gap-2 disabled:opacity-50">
+                                       {isImportingExamFile ? <span className="material-symbols-outlined text-[16px] animate-spin">refresh</span> : <span className="material-symbols-outlined text-[16px]">upload_file</span>}
+                                       {isImportingExamFile ? 'Analyse en cours...' : 'Importer Examen Complet'}
+                                    </button>
+                                  </div>
+                               </div>
                              </div>
                              
-                             <div className="flex gap-2 mb-4 bg-surface-container-highest p-1 rounded-lg w-max">
+                             <div className="text-xs text-on-surface-variant font-body-md mb-4 border-b border-outline-variant pb-4 relative z-10">
+                                L'importation d'un document complet détecte automatiquement les multiples exercices, les questions ouvertes ou QCM, et reconstruit la structure d'examen. Formats : PDF, Word, LaTeX, Images, etc.
+                             </div>
+                             
+                             <div className="flex gap-2 mb-4 bg-surface-container-highest p-1 rounded-lg w-max relative z-10">
                                 <button onClick={() => setSelectedExtractionType(QuestionType.MULTIPLE_CHOICE)} className={`px-4 py-1.5 rounded-md text-xs font-title-sm transition-all ${selectedExtractionType === QuestionType.MULTIPLE_CHOICE ? 'bg-surface-container-lowest text-on-surface shadow-sm' : 'text-on-surface-variant hover:text-on-surface'}`}>QCM</button>
                                 <button onClick={() => setSelectedExtractionType(QuestionType.TEXT)} className={`px-4 py-1.5 rounded-md text-xs font-title-sm transition-all ${selectedExtractionType === QuestionType.TEXT ? 'bg-surface-container-lowest text-on-surface shadow-sm' : 'text-on-surface-variant hover:text-on-surface'}`}>Texte</button>
                              </div>
 
-                             <textarea className="w-full h-32 p-4 bg-surface-container-lowest border border-outline-variant rounded-xl text-sm outline-none focus:border-primary resize-none placeholder:text-outline font-body-md text-on-surface" placeholder="Collez le texte brut de votre examen ici. L'IA va scanner et extraire les questions automatiquement..." value={bulkText} onChange={e => setBulkText(e.target.value)} />
+                             <textarea className="w-full h-32 p-4 bg-surface-container-lowest border border-outline-variant rounded-xl text-sm outline-none focus:border-primary resize-none placeholder:text-outline font-body-md text-on-surface relative z-10" placeholder="Extrait partiel : Collez le texte brut de questions ici. L'IA va scanner et ajouter ces questions à l'exercice courant..." value={bulkText} onChange={e => setBulkText(e.target.value)} />
                              
-                             <div className="flex justify-end mt-4">
+                             <div className="flex justify-end mt-4 relative z-10">
                                <button disabled={!bulkText.trim() || isParsing} onClick={async () => {
                                  setIsParsing(true); try { 
                                    const q = await parseExamContent(bulkText, selectedExtractionType, 2, 0); 
@@ -692,27 +895,25 @@ const App: React.FC = () => {
                                          </div>
 
                                          {q.type === QuestionType.TEXT && (
-                                            <>
-                                              <textarea className="w-full bg-surface-container-lowest border-2 border-outline-variant rounded-xl p-4 text-sm outline-none focus:border-primary min-h-[100px] resize-none font-body-md text-on-surface mb-2" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Saisissez ou générez le corrigé type..." />
-                                              
-                                              <div className="bg-surface-container p-4 rounded-xl border border-outline-variant mt-2">
-                                                <label className="text-xs font-label-caps text-secondary block mb-3 uppercase">Critères de correction (Grille)</label>
-                                                <div className="space-y-2">
-                                                  {(q.criteria || []).map((crit, cIdx) => (
-                                                    <div key={crit.id} className="flex gap-2">
-                                                      <input className="flex-1 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface" placeholder="Description du critère (ex: Identification correcte...)" value={crit.text} onChange={e => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits[cIdx].text = e.target.value; n[idx].criteria = crits; setStagedQuestions(n); }} />
-                                                      <input type="number" className="w-20 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface text-center" placeholder="Points" value={crit.points} onChange={e => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits[cIdx].points = parseFloat(e.target.value) || 0; n[idx].criteria = crits; setStagedQuestions(n); }} />
-                                                      <button onClick={() => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits.splice(cIdx, 1); n[idx].criteria = crits; setStagedQuestions(n); }} className="text-on-surface-variant hover:text-error p-2"><span className="material-symbols-outlined text-[18px]">delete</span></button>
-                                                    </div>
-                                                  ))}
-                                                  <button onClick={() => { const n = [...stagedQuestions]; n[idx].criteria = [...(n[idx].criteria || []), { id: generateId(), text: '', points: 1 }]; setStagedQuestions(n); }} className="text-sm font-title-sm text-green-600 flex items-center gap-1 hover:text-green-700 px-2 py-1 mt-2 rounded transition-colors"><span className="material-symbols-outlined text-[16px]">add</span> Ajouter un critère</button>
-                                                </div>
-                                              </div>
-                                            </>
+                                            <textarea className="w-full bg-surface-container-lowest border-2 border-outline-variant rounded-xl p-4 text-sm outline-none focus:border-primary min-h-[100px] resize-none font-body-md text-on-surface mb-2" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Saisissez ou générez le corrigé type..." />
                                          )}
                                          {q.type === QuestionType.MULTIPLE_CHOICE && (
-                                            <input type="text" className="w-full bg-surface-container-lowest border-2 border-outline-variant rounded-xl p-3 text-sm outline-none focus:border-primary font-body-md text-on-surface" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Indiquez la ou les bonnes réponses..." />
+                                            <input type="text" className="w-full bg-surface-container-lowest border-2 border-outline-variant rounded-xl p-3 text-sm outline-none focus:border-primary font-body-md text-on-surface mb-2" value={q.correctAnswer} onChange={e => { const n = [...stagedQuestions]; n[idx].correctAnswer = e.target.value; setStagedQuestions(n); }} placeholder="Indiquez la ou les bonnes réponses..." />
                                          )}
+
+                                         <div className="bg-surface-container p-4 rounded-xl border border-outline-variant mt-2">
+                                           <label className="text-xs font-label-caps text-secondary block mb-3 uppercase">Critères de correction (Grille)</label>
+                                           <div className="space-y-2">
+                                             {(q.criteria || []).map((crit, cIdx) => (
+                                               <div key={crit.id} className="flex gap-2">
+                                                 <input className="flex-1 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface" placeholder="Description du critère (ex: Identification correcte...)" value={crit.text} onChange={e => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits[cIdx].text = e.target.value; n[idx].criteria = crits; setStagedQuestions(n); }} />
+                                                 <input type="number" className="w-20 p-2 bg-surface-container-lowest border border-outline-variant rounded-md text-sm outline-none focus:border-primary text-on-surface text-center" placeholder="Points" value={crit.points} onChange={e => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits[cIdx].points = parseFloat(e.target.value) || 0; n[idx].criteria = crits; setStagedQuestions(n); }} />
+                                                 <button onClick={() => { const n = [...stagedQuestions]; const crits = [...(n[idx].criteria || [])]; crits.splice(cIdx, 1); n[idx].criteria = crits; setStagedQuestions(n); }} className="text-on-surface-variant hover:text-error p-2"><span className="material-symbols-outlined text-[18px]">delete</span></button>
+                                               </div>
+                                             ))}
+                                             <button onClick={() => { const n = [...stagedQuestions]; n[idx].criteria = [...(n[idx].criteria || []), { id: generateId(), text: '', points: 1 }]; setStagedQuestions(n); }} className="text-sm font-title-sm text-green-600 flex items-center gap-1 hover:text-green-700 px-2 py-1 mt-2 rounded transition-colors"><span className="material-symbols-outlined text-[16px]">add</span> Ajouter un critère</button>
+                                           </div>
+                                         </div>
 
                                       </div>
                                    </div>
@@ -1283,16 +1484,37 @@ const GradingSession = ({ exercises, students, submissions, setSubmissions, proj
              Corriger tout ({exercises.length})
           </button>
           </div>
-          <input type="file" ref={fileRef} className="hidden" accept="image/*" multiple onChange={async e => {
+          <input type="file" ref={fileRef} className="hidden" accept="image/*,.pdf" multiple onChange={async e => {
              const files = e.target.files; if (!files) return;
-             const newUrls: string[] = [];
-             for (let i=0; i<files.length; i++) { const compressed = await compressImage(await new Promise<string>(r => { const f = new FileReader(); f.onloadend = () => r(f.result as string); f.readAsDataURL(files[i]); })); newUrls.push(compressed); }
-             updateSubmission((urls, rots) => {
-                 return {
-                     urls: [...urls, ...newUrls],
-                     rots: [...rots, ...Array(newUrls.length).fill(0)]
-                 };
-             });
+             setIsProcessing(true);
+             try {
+               const newUrls: string[] = [];
+               for (let i=0; i<files.length; i++) { 
+                 const file = files[i];
+                 if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) {
+                    const pdfImages = await getImagesFromPdf(file);
+                    for (const imgUrl of pdfImages) {
+                       newUrls.push(imgUrl);
+                    }
+                 } else {
+                    const compressed = await compressImage(await new Promise<string>(r => { 
+                       const f = new FileReader(); f.onloadend = () => r(f.result as string); f.readAsDataURL(file); 
+                    })); 
+                    newUrls.push(compressed); 
+                 }
+               }
+               updateSubmission((urls, rots) => {
+                   return {
+                       urls: [...urls, ...newUrls],
+                       rots: [...rots, ...Array(newUrls.length).fill(0)]
+                   };
+               });
+             } catch (err) {
+               console.error(err);
+               alert("Erreur lors de l'importation. Assurez-vous que le fichier est valide.");
+             } finally {
+               setIsProcessing(false);
+             }
              e.target.value = '';
           }} />
        </div>
