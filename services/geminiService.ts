@@ -9,15 +9,54 @@ const PRO_MODEL = "gemini-3.1-pro-preview";
 
 // État de session : bascule en mode gratuit si le quota Pro est épuisé
 let isFreeModelFallbackActive = false;
+let fallbackLevel = 0;
+let fallbackTimestamp: number | null = null;
 
 export const setFreeModelFallback = (active: boolean) => {
   isFreeModelFallbackActive = active;
   if (active) {
+    if (fallbackLevel === 0) fallbackLevel = 1;
+    fallbackTimestamp = Date.now();
     window.dispatchEvent(new CustomEvent('gemini_fallback_active'));
+  } else {
+    fallbackLevel = 0;
+    fallbackTimestamp = null;
+    window.dispatchEvent(new CustomEvent('gemini_fallback_reset'));
   }
 };
 
 export const getIsFreeModelActive = () => isFreeModelFallbackActive;
+export const getFallbackTimestamp = () => fallbackTimestamp;
+
+export const resetModelFallback = () => {
+  setFreeModelFallback(false);
+};
+
+// Next midnight Pacific Time
+export const getNextMidnightPT = () => {
+  // PT is UTC-8 (or UTC-7 with DST). We can just use a simplistic approach: 
+  // Get current time in PT, set to midnight, add 1 day.
+  // Alternatively, just return a formatted string for the user indicating midnight PT.
+  const d = new Date();
+  const options: Intl.DateTimeFormatOptions = { 
+    timeZone: 'America/Los_Angeles', 
+    year: 'numeric', month: '2-digit', day: '2-digit', 
+    hour: '2-digit', minute: '2-digit', second: '2-digit' 
+  };
+  // To get the next midnight, we can just say "Minuit Heure du Pacifique (PT)"
+  // Let's compute actual next midnight in user's local timezone
+  const ptDate = new Date(d.toLocaleString("en-US", {timeZone: "America/Los_Angeles"}));
+  const nextMidnightPT = new Date(ptDate);
+  nextMidnightPT.setDate(ptDate.getDate() + 1);
+  nextMidnightPT.setHours(0, 0, 0, 0);
+  
+  // Diff in hours
+  const diffHours = (nextMidnightPT.getTime() - ptDate.getTime()) / (1000 * 60 * 60);
+  
+  const localRestoreTime = new Date(d.getTime() + diffHours * 60 * 60 * 1000);
+  
+  return localRestoreTime;
+};
 
 // --- Utilitaires ---
 
@@ -46,8 +85,8 @@ const recordApiCall = () => {
 async function callWithRetry<T>(
   operationName: string,
   apiCall: () => Promise<T>,
-  retries = 3, // Réduit pour basculer plus vite vers le gratuit si nécessaire
-  baseDelay = 2000
+  retries = 4, // Allow more retries spacing out for 429
+  baseDelay = 3000
 ): Promise<T> {
   for (let i = 0; i <= retries; i++) {
     try {
@@ -55,17 +94,30 @@ async function callWithRetry<T>(
       recordApiCall();
       return result;
     } catch (error: any) {
-      const msg = error.message?.toLowerCase() || "";
-      const isQuota = msg.includes('quota') || msg.includes('429') || msg.includes('exhausted') || msg.includes('limit');
+      const msg = (error instanceof Error ? error.message : JSON.stringify(error)).toLowerCase();
+      const stringifiedError = JSON.stringify(error).toLowerCase();
+      const isQuota = msg.includes('quota') || msg.includes('429') || msg.includes('exhausted') || msg.includes('limit') || msg.includes('503') || msg.includes('overloaded') || stringifiedError.includes('429') || stringifiedError.includes('503');
       
-      if (isQuota && !isFreeModelFallbackActive) {
-        console.warn(`[${operationName}] Quota détecté. Activation du mode de repli gratuit.`);
-        setFreeModelFallback(true);
-        // On relance l'appel immédiatement car le modèle va changer via getModelToUse()
-        throw error; 
+      if (isQuota) {
+        if (fallbackLevel === 0) {
+          console.warn(`[${operationName}] Quota détecté. Bascule vers gemini-2.5-flash.`);
+          fallbackLevel = 1; /* directly to flash */
+          setFreeModelFallback(true);
+          i = -1;
+          continue;
+        }
       }
 
-      if (i === retries) throw error;
+      if (i === retries) {
+         console.error(`[${operationName}] API call failed completely:`, error);
+         if (isQuota) {
+           const restoreTime = getNextMidnightPT();
+           const timeStr = restoreTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+           const dateStr = restoreTime.toLocaleDateString();
+           throw new Error(`Quota API toujours dépassé (y compris sur le modèle de repli) après plusieurs tentatives. Le quota sera réinitialisé vers : ${dateStr} à ${timeStr} (heure locale).`);
+         }
+         throw error;
+      }
 
       const delayTime = baseDelay * Math.pow(2, i);
       await wait(delayTime);
@@ -74,8 +126,11 @@ async function callWithRetry<T>(
   throw new Error("Echec de l'appel IA.");
 }
 
+const FALLBACK_2_5_FLASH_MODEL = "gemini-2.5-flash"; // final safety net
+
 const getModelToUse = (preferredModel: string) => {
-  return isFreeModelFallbackActive ? FLASH_MODEL : preferredModel;
+  if (fallbackLevel === 1) return FALLBACK_2_5_FLASH_MODEL;
+  return preferredModel;
 };
 
 /**
@@ -104,7 +159,7 @@ export const refineCorrectAnswer = async (text: string): Promise<string> => {
     `;
 
     const response = await ai.models.generateContent({
-      model: FLASH_MODEL, // Déjà gratuit/flash par nature
+      model: getModelToUse(PRO_MODEL),
       contents: { parts: [{ text: prompt }] },
     });
     return response.text?.trim() || text;
@@ -123,7 +178,7 @@ export const parseExamContent = async (
     const systemInstruction = `Analyse et structure en JSON cet examen. Type: ${type}, Points: ${defaultPoints}.`;
 
     const response = await ai.models.generateContent({
-      model: FLASH_MODEL,
+      model: getModelToUse(PRO_MODEL),
       contents: { parts: [{ text: rawText }] },
       config: {
         systemInstruction: systemInstruction,

@@ -15,9 +15,10 @@ import * as xlsx from 'xlsx';
 import { Button } from './components/Button';
 import { Input } from './components/Input';
 import { AppView, Question, QuestionType, Student, Submission, Exercise, GradingResult } from './types';
-import { gradeExercise, parseExamContent, parseFullExamDocument, extractSolutionsFromDocument, solveQuestion, refineCorrectAnswer, getIsFreeModelActive } from './services/geminiService';
+import { gradeExercise, parseExamContent, parseFullExamDocument, extractSolutionsFromDocument, solveQuestion, refineCorrectAnswer, getIsFreeModelActive, resetModelFallback, getNextMidnightPT } from './services/geminiService';
 import { getImagesFromPdf } from './services/pdfService';
 import * as mammoth from 'mammoth';
+import JSZip from 'jszip';
 
 // --- Gestion IndexedDB pour les gros volumes (100 Mo) ---
 
@@ -135,6 +136,7 @@ const App: React.FC = () => {
   const [storageStatus, setStorageStatus] = useState({ percentage: 0, usedMB: "0" });
   const [apiUsageCount, setApiUsageCount] = useState(getApiUsageCount());
   const [isFreeModeActive, setIsFreeModeActive] = useState(getIsFreeModelActive());
+  const [quotaRestoreTime, setQuotaRestoreTime] = useState<Date | null>(getIsFreeModelActive() ? getNextMidnightPT() : null);
 
   // Projets et Données
   const [projectName, setProjectName] = useState(() => localStorage.getItem('exam_grader_project_name') || '');
@@ -155,6 +157,7 @@ const App: React.FC = () => {
   const [exerciseGeneralCriteria, setExerciseGeneralCriteria] = useState('');
   const [stagedQuestions, setStagedQuestions] = useState<Question[]>([]);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [includeScansInExport, setIncludeScansInExport] = useState(true);
   const [bulkText, setBulkText] = useState('');
   const [isParsing, setIsParsing] = useState(false);
   const [selectedExtractionType, setSelectedExtractionType] = useState<QuestionType>(QuestionType.MULTIPLE_CHOICE);
@@ -331,12 +334,21 @@ const App: React.FC = () => {
 
   useEffect(() => {
     const handleApiUpdate = () => setApiUsageCount(getApiUsageCount());
-    const handleFallback = () => setIsFreeModeActive(true);
+    const handleFallback = () => {
+      setIsFreeModeActive(true);
+      setQuotaRestoreTime(getNextMidnightPT());
+    };
+    const handleFallbackReset = () => {
+      setIsFreeModeActive(false);
+      setQuotaRestoreTime(null);
+    };
     window.addEventListener('api_call_recorded', handleApiUpdate);
     window.addEventListener('gemini_fallback_active', handleFallback);
+    window.addEventListener('gemini_fallback_reset', handleFallbackReset);
     return () => {
       window.removeEventListener('api_call_recorded', handleApiUpdate);
       window.removeEventListener('gemini_fallback_active', handleFallback);
+      window.removeEventListener('gemini_fallback_reset', handleFallbackReset);
     };
   }, []);
 
@@ -367,6 +379,198 @@ const App: React.FC = () => {
   const getSubmissionScore = (sub: Submission) => {
     if (sub.adjustedScore !== undefined) return sub.adjustedScore;
     return (Object.values(sub.results) as GradingResult[]).reduce((a, r) => a + (r.score || 0), 0);
+  };
+
+  const getRotatedImageDataURL = (dataUrl: string, rotation: number): Promise<string> => {
+    if (!rotation || rotation === 0) return Promise.resolve(dataUrl);
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d')!;
+        if (rotation === 90 || rotation === 270) {
+          canvas.width = img.height;
+          canvas.height = img.width;
+        } else {
+          canvas.width = img.width;
+          canvas.height = img.height;
+        }
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate((rotation * Math.PI) / 180);
+        ctx.drawImage(img, -img.width / 2, -img.height / 2);
+        resolve(canvas.toDataURL('image/jpeg', 0.8));
+      };
+      img.src = dataUrl;
+    });
+  };
+
+  const getImageDimensions = (dataUrl: string): Promise<{ width: number, height: number }> => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        resolve({ width: img.width, height: img.height });
+      };
+      img.src = dataUrl;
+    });
+  };
+
+  const generateStudentGlobalPDF = async (student: Student, includeScans: boolean) => {
+    const doc = new jsPDF();
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    
+    doc.setFontSize(22); doc.setTextColor(30, 64, 175);
+    doc.text(`Bilan des compétences : ${student.name}`, 15, 20);
+    doc.setFontSize(14); doc.setTextColor(100);
+    doc.text(`ID : ${student.id} | Session : ${projectName || 'Sans nom'}`, 15, 30);
+    doc.setDrawColor(200); doc.line(15, 35, pageWidth - 15, 35);
+    
+    let currentY = 45;
+    let grandTotalScore = 0;
+    let grandTotalMax = 0;
+
+    exercises.forEach((ex, idx) => {
+      const sub = submissions.find(s => s.exerciseId === ex.id && s.studentId === student.id);
+      
+      const exMax = ex.questions.reduce((a, q) => a + q.maxPoints, 0);
+      const exScore = sub && sub.status === 'graded' ? getSubmissionScore(sub) : null;
+      
+      if (exScore !== null) {
+         grandTotalScore += exScore;
+      }
+      grandTotalMax += exMax;
+
+      if (currentY > pageHeight - 40) {
+        doc.addPage();
+        currentY = 20;
+      }
+
+      const scoreText = exScore !== null ? `[ ${exScore.toFixed(1)} / ${exMax} ]` : `[ Not Corrected ]`;
+
+      doc.setFontSize(16); doc.setTextColor(30, 64, 175);
+      doc.text(`Exercice ${idx + 1} : ${ex.title}  ${scoreText}`, 15, currentY);
+      
+      currentY += 10;
+      
+      if (sub && sub.status === 'graded') {
+         const tableData = ex.questions.map(q => {
+           const res = sub.results[q.id] as GradingResult | undefined;
+           return [ q.text, res?.transcription || "...", res?.feedback || "...", `${res?.score || 0}/${q.maxPoints}` ];
+         });
+         
+         autoTable(doc, {
+           startY: currentY, 
+           head: [['Question', 'Transcription', 'Remarques', 'Note']], 
+           body: tableData,
+           styles: { fontSize: 9 }, headStyles: { fillColor: [30, 64, 175] },
+           alternateRowStyles: { fillColor: [245, 247, 250] },
+         });
+         
+         currentY = (doc as any).lastAutoTable.finalY + 15;
+      } else {
+         doc.setFontSize(12); doc.setTextColor(200, 50, 50);
+         doc.text(`Not Corrected`, 15, currentY);
+         currentY += 15;
+      }
+    });
+
+    if (currentY > pageHeight - 60) {
+        doc.addPage();
+        currentY = 20;
+    }
+
+    const scaledScore = grandTotalMax > 0 ? (grandTotalScore / grandTotalMax) * 20 : 0;
+    const finalScoreStr = `${scaledScore.toFixed(2)}/20`;
+
+    // Red circle for total score
+    doc.setDrawColor(220, 38, 38);
+    doc.setFillColor(255, 255, 255);
+    doc.setLineWidth(1);
+    doc.circle(pageWidth / 2, currentY + 20, 16, 'S'); // Circle radius 16
+
+    doc.setFontSize(14);
+    doc.setTextColor(220, 38, 38);
+    doc.setFont("helvetica", "bold");
+    const textW = doc.getTextWidth(finalScoreStr);
+    doc.text(finalScoreStr, (pageWidth - textW) / 2, currentY + 21.5);
+    doc.setFont("helvetica", "normal"); // reset font style
+
+    currentY += 45;
+
+    if (includeScans) {
+      doc.setFontSize(12);
+      doc.setTextColor(100, 100, 100);
+      const remark = "Please scroll down to review your scanned exam copies";
+      const remW = doc.getTextWidth(remark);
+      doc.text(remark, (pageWidth - remW) / 2, currentY);
+      
+      // Draw small arrow manually
+      const arrowX = pageWidth / 2;
+      const arrowY = currentY + 5;
+      doc.setDrawColor(100, 100, 100);
+      doc.setLineWidth(0.5);
+      doc.line(arrowX, arrowY, arrowX, arrowY + 6); // vertical line
+      doc.line(arrowX - 2, arrowY + 4, arrowX, arrowY + 6); // left tip
+      doc.line(arrowX + 2, arrowY + 4, arrowX, arrowY + 6); // right tip
+      
+      currentY += 15;
+    }
+
+    if (includeScans) {
+      for (const ex of exercises) {
+        const sub = submissions.find(s => s.exerciseId === ex.id && s.studentId === student.id);
+        if (sub && sub.imageUrls && sub.imageUrls.length > 0) {
+          for (let i = 0; i < sub.imageUrls.length; i++) {
+            doc.addPage();
+            doc.setFontSize(12); doc.setTextColor(30, 64, 175);
+            doc.text(`Annexe - ${ex.title} (Page ${i + 1}) - ${student.name}`, 15, 15);
+            
+            const rawUrl = sub.imageUrls[i];
+            const rot = sub.rotations ? sub.rotations[i] || 0 : 0;
+            const finalImgUrl = await getRotatedImageDataURL(rawUrl, rot);
+            
+            const { width: w, height: h } = await getImageDimensions(finalImgUrl);
+            const maxW = pageWidth - 20;
+            const maxH = pageHeight - 30;
+            let drawW = w;
+            let drawH = h;
+            if (drawW > maxW) { drawH = drawH * (maxW / drawW); drawW = maxW; }
+            if (drawH > maxH) { drawW = drawW * (maxH / drawH); drawH = maxH; }
+            
+            const fileType = finalImgUrl.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+            
+            const x = (pageWidth - drawW) / 2;
+            doc.addImage(finalImgUrl, fileType, x, 22, drawW, drawH);
+          }
+        }
+      }
+    }
+
+    return doc;
+  };
+
+  const downloadStudentGlobalPDF = async (student: Student) => {
+    const doc = await generateStudentGlobalPDF(student, includeScansInExport);
+    doc.save(`${student.name.replace(/\s+/g, '_')}_corrections.pdf`);
+  };
+
+  const exportAllStudentsPDFZipped = async () => {
+    const zip = new JSZip();
+    
+    for (const student of students) {
+       const doc = await generateStudentGlobalPDF(student, includeScansInExport);
+       const pdfOutput = doc.output('arraybuffer');
+       zip.file(`${student.name.replace(/\s+/g, '_')}_corrections.pdf`, pdfOutput);
+    }
+    
+    const content = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(content);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Corrections_Globales_${projectName ? projectName.replace(/\s+/g, '_') : 'Session'}.zip`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
   const exportGlobalGradesCSV = () => {
@@ -544,9 +748,21 @@ const App: React.FC = () => {
             <div className="bg-orange-950/30 border border-orange-900/50 rounded-lg p-3">
               <div className="flex items-center gap-2 mb-1">
                 <span className="material-symbols-outlined text-sm text-orange-500">bolt</span>
-                <span className="text-[10px] font-bold text-orange-500 uppercase">Mode gratuit</span>
+                <span className="text-[10px] font-bold text-orange-500 uppercase">Mode gratuit ("Flash")</span>
               </div>
-              <p className="text-[10px] text-orange-400/80 leading-tight">Quota Pro épuisé. IA Flash en cours.</p>
+              <p className="text-[10px] text-orange-400/80 leading-tight mb-2">Quota Pro épuisé. IA Flash en cours de repli.</p>
+              {quotaRestoreTime && (
+                 <p className="text-[10px] text-orange-300/80 leading-tight border-t border-orange-900/30 pt-1 mt-1">
+                   Restauration prévue vers :<br/>
+                   <span className="font-bold">{quotaRestoreTime.toLocaleDateString()} à {quotaRestoreTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span> (Heure locale)
+                 </p>
+              )}
+              <button 
+                onClick={resetModelFallback}
+                className="mt-2 text-[10px] bg-orange-900/30 hover:bg-orange-900/50 text-orange-400 py-1 px-2 rounded border border-orange-800/50 transition-colors w-full"
+              >
+                Réessayer le modèle Pro
+              </button>
             </div>
           )}
           <div className="flex flex-col gap-1">
@@ -941,16 +1157,26 @@ const App: React.FC = () => {
                     <h1 className="font-headline-md text-headline-md text-on-surface mb-2">Gestion des Candidats</h1>
                     <p className="font-body-md text-body-md text-on-surface-variant">Importez vos listes d'étudiants et suivez l'avancement des notations.</p>
                   </div>
-                  <div className="flex gap-3">
-                    <button onClick={exportGlobalGradesExcel} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
-                      <span className="material-symbols-outlined text-secondary text-sm">table_view</span>
-                      Export Excel
-                    </button>
-                    <button onClick={exportGlobalGradesCSV} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
-                      <span className="material-symbols-outlined text-secondary text-sm">description</span>
-                      Export CSV
-                    </button>
-                    <input type="file" ref={fileStudentImportRef} className="hidden" accept=".txt,.csv" onChange={importStudentList} />
+                  <div className="flex flex-col items-end gap-2">
+                    <div className="flex gap-3">
+                      <button onClick={exportGlobalGradesExcel} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
+                        <span className="material-symbols-outlined text-secondary text-sm">table_view</span>
+                        Export Excel
+                      </button>
+                      <button onClick={exportGlobalGradesCSV} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
+                        <span className="material-symbols-outlined text-secondary text-sm">description</span>
+                        Export CSV
+                      </button>
+                      <button onClick={exportAllStudentsPDFZipped} className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg text-on-surface font-title-sm text-sm hover:bg-surface-container-low transition-colors shadow-sm">
+                        <span className="material-symbols-outlined text-secondary text-sm">folder_zip</span>
+                        Export Tous (PDF/Zip)
+                      </button>
+                      <input type="file" ref={fileStudentImportRef} className="hidden" accept=".txt,.csv" onChange={importStudentList} />
+                    </div>
+                    <label className="flex items-center gap-2 text-sm text-on-surface-variant cursor-pointer">
+                      <input type="checkbox" checked={includeScansInExport} onChange={e => setIncludeScansInExport(e.target.checked)} className="rounded border-outline text-primary focus:ring-primary h-4 w-4" />
+                      Inclure les copies scannées dans les PDF
+                    </label>
                   </div>
                 </div>
 
@@ -1091,7 +1317,16 @@ const App: React.FC = () => {
                               )}
                               {isGraded && <span className="font-body-md text-sm text-on-surface-variant mb-1">/ {totalMax}</span>}
                               
-                              <button onClick={(e) => { e.stopPropagation(); setStudents(students.filter(x => x.id !== s.id)); }} className="ml-auto text-secondary hover:text-error transition-colors p-1 opacity-0 group-hover:opacity-100"><Trash2 className="w-4 h-4" /></button>
+                              <div className="ml-auto opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
+                                {isGraded && (
+                                  <button onClick={(e) => { e.stopPropagation(); downloadStudentGlobalPDF(s); }} className="text-secondary hover:text-primary transition-colors p-1" title="Télécharger le bilan PDF">
+                                    <span className="material-symbols-outlined text-[18px]">download</span>
+                                  </button>
+                                )}
+                                <button onClick={(e) => { e.stopPropagation(); setStudents(students.filter(x => x.id !== s.id)); }} className="text-secondary hover:text-error transition-colors p-1" title="Supprimer l'étudiant">
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
                             </div>
                             
                             <div className={`space-y-2 ${!isGraded ? 'opacity-50' : ''}`}>
@@ -1438,7 +1673,7 @@ const GradingSession = ({ exercises, students, submissions, setSubmissions, proj
                      return [...prev, { id: generateId(), studentId: sId, exerciseId: eId, imageUrls: sub!.imageUrls, rotations: sub!.rotations, results: r, status: 'graded' }];
                    }
                  });
-               } catch (err: any) { alert("Erreur réseau ou Quota API."); } finally { setIsProcessing(false); }
+               } catch (err: any) { alert("Erreur : " + (err.message || "Erreur réseau ou Quota API.")); } finally { setIsProcessing(false); }
             }}>
                <span className="material-symbols-outlined text-[18px]">rule</span> 
                Corriger ce sujet
@@ -1450,17 +1685,24 @@ const GradingSession = ({ exercises, students, submissions, setSubmissions, proj
                const imageUrls = sub!.imageUrls;
                const rotations = sub!.rotations;
                
-               // Grade all exercises defined for this project in parallel
-               const results = await Promise.all(
-                 exercises.map(ex => 
-                   gradeExercise(ex, imageUrls)
-                     .then(r => ({ exerciseId: ex.id, results: r }))
-                     .catch(err => {
-                       console.error(`Failed to grade exercise ${ex.id}:`, err);
-                       return { exerciseId: ex.id, results: null };
-                     })
-                 )
-               );
+               // Grade sequentially to avoid parallel throttling / quota issues
+               const results = [];
+               let quotaErrorMsg = "";
+               for (const ex of exercises) {
+                 try {
+                   const r = await gradeExercise(ex, imageUrls);
+                   results.push({ exerciseId: ex.id, results: r });
+                 } catch (err: any) {
+                   console.error(`Failed to grade exercise ${ex.id}:`, err);
+                   results.push({ exerciseId: ex.id, results: null });
+                   // Si c'est une erreur de quota, on s'arrête mais on sauvegarde ce qui est déjà fait
+                   const msg = (err.message || "").toLowerCase();
+                   if (msg.includes('quota') || msg.includes('429') || msg.includes('exhausted') || msg.includes('limit') || msg.includes('503') || msg.includes('overloaded')) {
+                     quotaErrorMsg = err.message;
+                     break;
+                   }
+                 }
+               }
 
                setSubmissions((prev: Submission[]) => {
                  let next = [...prev];
@@ -1478,7 +1720,11 @@ const GradingSession = ({ exercises, students, submissions, setSubmissions, proj
                  });
                  return next;
                });
-             } catch (err: any) { alert("Erreur générale lors de la correction. Vérifiez votre Quota API ou connexion réseau."); } finally { setIsProcessing(false); }
+               
+               if (quotaErrorMsg) {
+                 alert(`Correction partielle car le Quota API est atteint. Attendez un peu puis corrigez le reste : ${quotaErrorMsg}`);
+               }
+             } catch (err: any) { alert("Erreur : " + (err.message || "Erreur générale lors de la correction. Vérifiez votre Quota API ou connexion réseau.")); } finally { setIsProcessing(false); }
           }}>
              <span className="material-symbols-outlined text-[18px]">magic_button</span> 
              Corriger tout ({exercises.length})
